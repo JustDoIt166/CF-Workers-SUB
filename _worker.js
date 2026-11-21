@@ -1,3 +1,5 @@
+import { connect } from 'cloudflare:sockets';
+
 export default {
     async fetch(request, env) {
         const mytoken = (env.TOKEN || '').trim();
@@ -23,7 +25,12 @@ export default {
 
         // 提取 Token（支持 ?token= 或路径首段 /<token>）
         let token = (url.searchParams.get('token') || '').trim();
-        const pathToken = decodeURIComponent(url.pathname.split('/')[1] || '').trim();
+        let pathToken = '';
+        try {
+            pathToken = decodeURIComponent(url.pathname.split('/')[1] || '').trim();
+        } catch {
+            pathToken = (url.pathname.split('/')[1] || '').trim();
+        }
 
         // 基于 SHA-256 派生只读回调 Token（每日轮换）与访客 Token
         const dayBucket = Math.floor(Date.now() / 86400000);
@@ -37,11 +44,15 @@ export default {
         const isAdmin = token === mytoken;
         const isGuest = token === guestToken;
         const isCallback = token === fakeToken;
+        const action = (url.searchParams.get('action') || '').toLowerCase();
 
         // -------------------------------------------------------------
         // 1. 严格鉴权与角色隔离
         // -------------------------------------------------------------
         if (!isAdmin && !isGuest && !isCallback) {
+            if (action) {
+                return jsonResponse({ ok: false, error: '鉴权失败：无效的管理员 Token' }, 401);
+            }
             return new Response(await nginx(), {
                 headers: { 'Content-Type': 'text/html; charset=utf-8' }
             });
@@ -49,12 +60,15 @@ export default {
 
         // 只读回调令牌仅允许访问 ?b64=1 聚合源接口，禁止访问 UI 与其他接口
         if (isCallback && !url.searchParams.has('b64')) {
+            if (action) {
+                return jsonResponse({ ok: false, error: '只读回调令牌无权访问管理接口' }, 403);
+            }
             return new Response(await nginx(), {
                 headers: { 'Content-Type': 'text/html; charset=utf-8' }
             });
         }
 
-        // 流量信息（修正 expire 为标准 10 位秒级时间戳）
+        // 流量信息（标准 10 位秒级时间戳）
         const totalTB = Number(env.TOTAL_TB) > 0 ? Number(env.TOTAL_TB) : 99;
         const expireMs = Number(env.EXPIRE_TS) > 0 ? Number(env.EXPIRE_TS) : 4102329600000;
         const expireSeconds = expireMs > 1e11 ? Math.floor(expireMs / 1000) : Math.floor(expireMs);
@@ -75,42 +89,86 @@ export default {
             'Cache-Control': 'no-store'
         };
 
-        const action = (url.searchParams.get('action') || '').toLowerCase();
-
         // -------------------------------------------------------------
-        // 2. 管理接口：订阅源健康检测与节点统计 (?action=check)
+        // 2. 管理接口：健康检测 / 单节点测活 / KV 备份恢复（全局异常兜底 JSON）
         // -------------------------------------------------------------
         if (action === 'check') {
             if (!isAdmin) {
                 return jsonResponse({ ok: false, error: '仅管理员可执行健康检测' }, 403);
             }
-            let rawInput = '';
-            let filterOptions = getFilterOptionsFromParams(url.searchParams, env);
+            try {
+                let rawInput = '';
+                let probeManual = true;
+                let filterOptions = getFilterOptionsFromParams(url.searchParams, env);
 
-            if (request.method === 'POST') {
-                const ct = (request.headers.get('Content-Type') || '').toLowerCase();
-                if (ct.includes('application/json')) {
-                    try {
+                if (request.method === 'POST') {
+                    const ct = (request.headers.get('Content-Type') || '').toLowerCase();
+                    if (ct.includes('application/json')) {
                         const body = await request.json();
                         rawInput = typeof body.content === 'string' ? body.content : '';
+                        if (body.probeManual !== undefined) probeManual = parseBool(body.probeManual, true);
                         filterOptions = {
                             clean: body.clean !== undefined ? parseBool(body.clean, true) : filterOptions.clean,
                             exclude: typeof body.exclude === 'string' ? body.exclude.trim() : filterOptions.exclude,
                             include: typeof body.include === 'string' ? body.include.trim() : filterOptions.include,
                             rename: typeof body.rename === 'string' ? body.rename.trim() : filterOptions.rename
                         };
-                    } catch {
-                        return jsonResponse({ ok: false, error: '无效的 JSON 请求体' }, 400);
+                    } else {
+                        rawInput = await request.text();
                     }
-                } else {
-                    rawInput = await request.text();
+                } else if (env.KV) {
+                    rawInput = (await env.KV.get('LINK.txt')) || '';
                 }
-            } else if (env.KV) {
-                rawInput = (await env.KV.get('LINK.txt')) || '';
-            }
 
-            const report = await runHealthCheck(rawInput, env, filterOptions);
-            return jsonResponse({ ok: true, ...report }, 200);
+                const report = await runHealthCheck(rawInput, env, filterOptions, probeManual);
+                return jsonResponse({ ok: true, ...report }, 200);
+            } catch (err) {
+                return jsonResponse({ ok: false, error: `健康检测执行异常: ${err && err.message ? err.message : String(err)}` }, 500);
+            }
+        }
+
+        if (action === 'check_node') {
+            if (!isAdmin) {
+                return jsonResponse({ ok: false, error: '仅管理员可执行节点测活' }, 403);
+            }
+            if (request.method !== 'POST') {
+                return jsonResponse({ ok: false, error: '请使用 POST 提交节点 URI' }, 405);
+            }
+            try {
+                const body = await request.json();
+                const uris = Array.isArray(body.uris)
+                    ? body.uris
+                    : (typeof body.uri === 'string' ? [body.uri] : []);
+                if (uris.length === 0) {
+                    return jsonResponse({ ok: false, error: '未提供待检测的节点 URI' }, 400);
+                }
+                const limited = uris.slice(0, 15);
+                const results = await mapWithConcurrency(limited, 4, async (uri, idx) => {
+                    const r = await probeManualNode(uri, limited.length === 1);
+                    return { index: idx, ...r };
+                });
+                return jsonResponse({ ok: true, checkedAt: new Date().toISOString(), results }, 200);
+            } catch (err) {
+                return jsonResponse({ ok: false, error: `节点测活失败: ${err && err.message ? err.message : String(err)}` }, 500);
+            }
+        }
+
+        if (action === 'backup') {
+            if (!isAdmin) {
+                return jsonResponse({ ok: false, error: '仅管理员可读取备份' }, 403);
+            }
+            if (!env.KV) {
+                return jsonResponse({ ok: false, error: '未绑定 KV 命名空间' }, 501);
+            }
+            try {
+                const backup = await env.KV.get('LINK_BACKUP.txt');
+                if (backup === null) {
+                    return jsonResponse({ ok: false, error: '暂无历史备份版本' }, 404);
+                }
+                return jsonResponse({ ok: true, content: backup }, 200);
+            } catch (err) {
+                return jsonResponse({ ok: false, error: `读取备份失败: ${err && err.message ? err.message : String(err)}` }, 500);
+            }
         }
 
         // -------------------------------------------------------------
@@ -159,7 +217,7 @@ export default {
         }
 
         // -------------------------------------------------------------
-        // 4. 聚合、清洗、过滤与自动重命名（仅 ?b64=1 执行，彻底消除双重拉取）
+        // 4. 聚合、清洗、过滤与自动重命名（仅 ?b64=1 执行）
         // -------------------------------------------------------------
         const filterOptions = getFilterOptionsFromParams(url.searchParams, env);
 
@@ -186,7 +244,7 @@ export default {
         responseHeaders['content-type'] = targetContentType[targetPath] || responseHeaders['content-type'];
         responseHeaders['X-Detected-Target'] = targetPath;
 
-        const reqSelectedRules = url.searchParams.get('selectedRules') || '';
+        const reqSelectedRules = url.searchParams.get('selectedRules') || 'minimal';
         const reqCustomRules = url.searchParams.get('customRules');
         const reqGroup = url.searchParams.has('group_by_country') ? url.searchParams.get('group_by_country') : 'false';
         const reqPin = url.searchParams.get('pin') || 'false';
@@ -199,7 +257,6 @@ export default {
         const rawConfig = url.searchParams.get('config');
         const normalizedConfig = normalizeConfig(rawConfig);
 
-        // 构造只读回调地址，避免向第三方转换后端泄露管理员 TOKEN，同时透传清洗/过滤/重命名参数
         const callbackParams = new URLSearchParams();
         callbackParams.set('b64', '1');
         if (!filterOptions.clean) callbackParams.set('clean', 'false');
@@ -212,7 +269,6 @@ export default {
         if (normalizedConfig) {
             backendParams.set('config', normalizedConfig);
         } else {
-            // 轻量校验是否存在源配置（零外部网络请求）
             const hasKvData = env.KV ? Boolean(((await env.KV.get('LINK.txt')) || '').trim()) : false;
             const hasEnvSub = Boolean((env.LINKSUB || '').trim());
             if (!hasKvData && !hasEnvSub) {
@@ -228,16 +284,8 @@ export default {
         backendParams.set('group_by_country', reqGroup);
         if (reqLang) backendParams.set('lang', reqLang);
 
-        // 解除互斥：允许 selectedRules 与 customRules 同时生效叠加
         const hasCustomRules = Boolean(reqCustomRules && reqCustomRules.trim() !== '[]' && reqCustomRules.trim().length > 2);
-        const hasSelectedRules = Boolean(reqSelectedRules && reqSelectedRules.trim() !== '');
-
-        if (hasSelectedRules) {
-            backendParams.set('selectedRules', reqSelectedRules);
-        } else if (!hasCustomRules) {
-            // 两者都未指定时才回落到精简预设，避免叠加自定义规则时强塞 minimal
-            backendParams.set('selectedRules', 'minimal');
-        }
+        backendParams.set('selectedRules', reqSelectedRules);
         if (hasCustomRules) {
             backendParams.set('customRules', reqCustomRules);
             if (reqPin === 'true') backendParams.set('pin', 'true');
@@ -292,10 +340,6 @@ export default {
                 });
             }
 
-            if (!backendText.trim()) {
-                console.warn('后端返回空内容:', backendUrl);
-            }
-
             return new Response(backendText, { headers: responseHeaders });
         } catch (e) {
             console.error('转换失败:', e);
@@ -308,7 +352,7 @@ export default {
 };
 
 // ============================================================
-// 核心工具：User-Agent 自动适配
+// 核心工具：User-Agent 自动适配 & 并发控制
 // ============================================================
 function detectTargetFromUA(uaHeader) {
     const ua = (uaHeader || '').toLowerCase();
@@ -319,8 +363,21 @@ function detectTargetFromUA(uaHeader) {
     return 'singbox';
 }
 
+async function mapWithConcurrency(items, concurrency, fn) {
+    const results = new Array(items.length);
+    let cursor = 0;
+    const workers = Array.from({ length: Math.min(concurrency, items.length) }, async () => {
+        while (cursor < items.length) {
+            const current = cursor++;
+            results[current] = await fn(items[current], current);
+        }
+    });
+    await Promise.all(workers);
+    return results;
+}
+
 // ============================================================
-// 节点源解析、抓取、清洗、过滤与自动重命名
+// 手动节点解析与真实连通性测活（防 unhandled rejection 崩溃）
 // ============================================================
 const SUPPORTED_NODE_SCHEMES = [
     'vmess://', 'vless://', 'trojan://', 'ss://', 'ssr://',
@@ -329,9 +386,335 @@ const SUPPORTED_NODE_SCHEMES = [
     'http://', 'https://', 'anytls://', 'snell://'
 ];
 
-// 默认垃圾信息节点正则（机场公告、流量提示、过期提示、官网引流等）
+const UDP_ONLY_SCHEMES = new Set(['hysteria', 'hysteria2', 'hy2', 'tuic', 'wireguard', 'wg']);
+
 const DEFAULT_JUNK_NODE_REGEX = /(剩余流量|套餐到期|过期时间|到期时间|距离下次重置|重置剩余|流量重置|可用流量|已用流量|官网|最新域名|发布页|备用域名|防失联|群组|电报群|频道|客服|工单|续费|套餐|公告|通知|说明|使用教程|邀请|返利|测试勿用|expire|traffic|remaining|reset\s*day|official\s*site)/i;
 
+function parseNodeEndpoint(rawUri) {
+    const uri = (rawUri || '').replace(/[\u0000-\u001F\u007F]/g, '').trim();
+    const scheme = detectNodeScheme(uri);
+    if (!scheme) {
+        return { valid: false, scheme: '', protocol: 'UNKNOWN', name: '', host: '', port: 0, error: '不支持的节点协议或格式错误' };
+    }
+
+    const protocol = normalizeProtocolLabel(scheme);
+    const extracted = extractNodeName(uri, scheme);
+    let name = extracted.name || '';
+    let host = '';
+    let port = 0;
+    let transport = 'tcp';
+    let tls = false;
+    let sni = '';
+    let path = '/';
+
+    try {
+        if (scheme === 'vmess') {
+            if (!extracted.vmessObj) {
+                return { valid: false, scheme, protocol, name, host: '', port: 0, error: 'VMess Base64/JSON 解析失败' };
+            }
+            const obj = extracted.vmessObj;
+            host = String(obj.add || '').trim();
+            port = Number(obj.port || 0);
+            name = String(obj.ps || host || 'VMess').trim();
+            transport = String(obj.net || 'tcp').toLowerCase();
+            tls = String(obj.tls || '').toLowerCase() === 'tls' || port === 443;
+            sni = String(obj.sni || obj.host || '').trim();
+            path = String(obj.path || '/').trim() || '/';
+        } else if (scheme === 'ssr') {
+            if (!extracted.ssrDecoded) {
+                return { valid: false, scheme, protocol, name, host: '', port: 0, error: 'SSR Base64 解析失败' };
+            }
+            const mainPart = extracted.ssrDecoded.split('/?')[0];
+            const parts = mainPart.split(':');
+            if (parts.length < 6) {
+                return { valid: false, scheme, protocol, name, host: '', port: 0, error: 'SSR 字段不完整' };
+            }
+            port = Number(parts[parts.length - 5]);
+            host = parts.slice(0, parts.length - 5).join(':').replace(/^\[|\]$/g, '');
+        } else if (scheme === 'ss') {
+            const withoutScheme = uri.slice(5);
+            const hashIdx = withoutScheme.indexOf('#');
+            const body = hashIdx === -1 ? withoutScheme : withoutScheme.slice(0, hashIdx);
+            const qIdx = body.indexOf('?');
+            const core = qIdx === -1 ? body : body.slice(0, qIdx);
+            let hostPort = '';
+            if (core.includes('@')) {
+                hostPort = core.slice(core.lastIndexOf('@') + 1);
+            } else {
+                const decoded = base64Decode(core);
+                if (!decoded.includes('@')) {
+                    return { valid: false, scheme, protocol, name, host: '', port: 0, error: 'SS 链接缺少 @host:port' };
+                }
+                hostPort = decoded.slice(decoded.lastIndexOf('@') + 1);
+            }
+            const parsedHP = splitHostPort(hostPort);
+            host = parsedHP.host;
+            port = parsedHP.port;
+        } else {
+            const normalizedUrl = uri.replace(/^[a-z0-9+.-]+:\/\//i, 'https://');
+            const u = new URL(normalizedUrl);
+            host = u.hostname.replace(/^\[|\]$/g, '');
+            port = Number(u.port || (scheme === 'http' ? 80 : 443));
+            transport = (u.searchParams.get('type') || u.searchParams.get('net') || 'tcp').toLowerCase();
+            const sec = (u.searchParams.get('security') || '').toLowerCase();
+            tls = ['tls', 'reality', 'xtls'].includes(sec) || ['trojan', 'anytls', 'https', 'hy2', 'hysteria2', 'tuic'].includes(scheme);
+            sni = (u.searchParams.get('sni') || u.searchParams.get('host') || '').trim();
+            path = (u.searchParams.get('path') || '/').trim() || '/';
+            if (!name) name = `${protocol}-${host}`;
+        }
+    } catch (err) {
+        return { valid: false, scheme, protocol, name, host: '', port: 0, error: `URI 解析异常: ${err.message || err}` };
+    }
+
+    if (!host) {
+        return { valid: false, scheme, protocol, name, host: '', port: 0, error: '缺少服务器地址 (host)' };
+    }
+    if (!Number.isInteger(port) || port < 1 || port > 65535) {
+        return { valid: false, scheme, protocol, name, host, port: 0, error: `无效端口: ${port}` };
+    }
+
+    return {
+        valid: true,
+        uri,
+        scheme,
+        protocol,
+        name: name || `${host}:${port}`,
+        host,
+        port,
+        transport,
+        tls,
+        sni,
+        path,
+        isUdp: UDP_ONLY_SCHEMES.has(scheme)
+    };
+}
+
+function splitHostPort(hp) {
+    const str = String(hp || '').trim();
+    if (str.startsWith('[')) {
+        const closeIdx = str.indexOf(']');
+        if (closeIdx === -1) return { host: '', port: 0 };
+        const host = str.slice(1, closeIdx);
+        const rest = str.slice(closeIdx + 1);
+        const port = rest.startsWith(':') ? Number(rest.slice(1)) : 0;
+        return { host, port };
+    }
+    const colonIdx = str.lastIndexOf(':');
+    if (colonIdx === -1) return { host: str, port: 0 };
+    return {
+        host: str.slice(0, colonIdx),
+        port: Number(str.slice(colonIdx + 1))
+    };
+}
+
+async function dohResolve(hostname, timeoutMs = 2500) {
+    const start = Date.now();
+    if (/^\d{1,3}(\.\d{1,3}){3}$/.test(hostname) || hostname.includes(':')) {
+        return { ok: true, latencyMs: 0, ips: [hostname], isIp: true };
+    }
+    try {
+        const res = await fetch(`https://cloudflare-dns.com/dns-query?name=${encodeURIComponent(hostname)}&type=A`, {
+            headers: { 'Accept': 'application/dns-json' },
+            signal: AbortSignal.timeout(timeoutMs)
+        });
+        const latencyMs = Date.now() - start;
+        if (!res.ok) return { ok: false, latencyMs, ips: [], error: `DoH HTTP ${res.status}` };
+        const data = await res.json();
+        const ips = (data.Answer || []).filter(a => a.type === 1 || a.type === 28).map(a => a.data);
+        if (data.Status !== 0 || ips.length === 0) {
+            return { ok: false, latencyMs, ips: [], error: '域名无有效 A/AAAA 解析记录' };
+        }
+        return { ok: true, latencyMs, ips, isIp: false };
+    } catch (err) {
+        return { ok: false, latencyMs: Date.now() - start, ips: [], error: err && err.message ? err.message : String(err) };
+    }
+}
+
+async function tcpProbe(hostname, port, timeoutMs = 3000) {
+    const start = Date.now();
+    let socket = null;
+    let timer = null;
+    try {
+        socket = connect({ hostname, port: Number(port) });
+        // 关键：预先吞掉 socket.opened / socket.closed 的延迟 rejection，防止 Workers 抛出 1101 HTML 错误页
+        const openedPromise = socket.opened.then(
+            () => ({ ok: true }),
+            (err) => ({ ok: false, err })
+        );
+        if (socket.closed && typeof socket.closed.catch === 'function') {
+            socket.closed.catch(() => {});
+        }
+        const timeoutPromise = new Promise((resolve) => {
+            timer = setTimeout(() => resolve({ ok: false, timeout: true }), timeoutMs);
+        });
+
+        const outcome = await Promise.race([openedPromise, timeoutPromise]);
+        const latencyMs = Date.now() - start;
+        if (outcome.ok) {
+            return { ok: true, latencyMs, method: 'TCP', detail: `TCP 握手成功 (${latencyMs}ms)` };
+        }
+        if (outcome.timeout) {
+            return { ok: false, latencyMs, method: 'TCP', detail: `TCP 连接超时 (>${timeoutMs}ms)` };
+        }
+        const msg = outcome.err && outcome.err.message ? outcome.err.message : String(outcome.err || 'TCP 连接失败');
+        return { ok: false, latencyMs, method: 'TCP', detail: msg };
+    } catch (err) {
+        const latencyMs = Date.now() - start;
+        const msg = err && err.message ? err.message : String(err);
+        return { ok: false, latencyMs, method: 'TCP', detail: msg };
+    } finally {
+        if (timer) clearTimeout(timer);
+        if (socket) {
+            try {
+                const closeRet = socket.close();
+                if (closeRet && typeof closeRet.catch === 'function') closeRet.catch(() => {});
+            } catch {}
+        }
+    }
+}
+
+async function httpFallbackProbe(host, port, useTls, sniOrHost, path, timeoutMs = 3000) {
+    const start = Date.now();
+    const proto = useTls ? 'https' : 'http';
+    const isIp = /^\d{1,3}(\.\d{1,3}){3}$/.test(host) || host.includes(':');
+    const targetHost = (isIp && sniOrHost) ? sniOrHost : host;
+    const isDefaultPort = (useTls && Number(port) === 443) || (!useTls && Number(port) === 80);
+    const portSuffix = isDefaultPort ? '' : `:${port}`;
+    const cleanPath = path && path.startsWith('/') ? path : '/';
+    const probeUrl = `${proto}://${targetHost}${portSuffix}${cleanPath}`;
+    try {
+        const res = await fetch(probeUrl, {
+            method: 'GET',
+            redirect: 'manual',
+            headers: { 'User-Agent': 'Mozilla/5.0' },
+            signal: AbortSignal.timeout(timeoutMs)
+        });
+        const latencyMs = Date.now() - start;
+        return {
+            ok: true,
+            latencyMs,
+            method: useTls ? 'HTTPS' : 'HTTP',
+            detail: `${useTls ? 'HTTPS' : 'HTTP'} 握手可达 (HTTP ${res.status}, ${latencyMs}ms)`
+        };
+    } catch (err) {
+        const latencyMs = Date.now() - start;
+        return {
+            ok: false,
+            latencyMs,
+            method: useTls ? 'HTTPS' : 'HTTP',
+            detail: err && err.message ? err.message : String(err)
+        };
+    }
+}
+
+async function probeManualNode(rawUri, includeDnsDiag = false) {
+    const parsed = parseNodeEndpoint(rawUri);
+    if (!parsed.valid) {
+        return {
+            uri: rawUri,
+            name: parsed.name || '无效节点',
+            protocol: parsed.protocol || 'UNKNOWN',
+            host: parsed.host || '',
+            port: parsed.port || 0,
+            status: 'invalid',
+            ok: false,
+            latencyMs: 0,
+            method: 'PARSE',
+            detail: parsed.error || '节点格式无效'
+        };
+    }
+
+    if (parsed.isUdp) {
+        const dns = await dohResolve(parsed.host, 2500);
+        if (!dns.ok) {
+            return {
+                uri: parsed.uri,
+                name: parsed.name,
+                protocol: parsed.protocol,
+                host: parsed.host,
+                port: parsed.port,
+                status: 'fail',
+                ok: false,
+                latencyMs: dns.latencyMs,
+                method: 'DNS',
+                detail: `域名解析失败: ${dns.error}`
+            };
+        }
+        return {
+            uri: parsed.uri,
+            name: parsed.name,
+            protocol: parsed.protocol,
+            host: parsed.host,
+            port: parsed.port,
+            status: 'udp',
+            ok: true,
+            latencyMs: dns.latencyMs,
+            method: 'UDP/DNS',
+            detail: dns.isIp
+                ? 'UDP 协议格式有效（Workers 仅支持 TCP 探测，无法验证 UDP 端口）'
+                : `DNS 解析正常 (${dns.ips[0]})，UDP 协议跳过端口握手`
+        };
+    }
+
+    const tcpRes = await tcpProbe(parsed.host, parsed.port, 3000);
+    if (tcpRes.ok) {
+        return {
+            uri: parsed.uri,
+            name: parsed.name,
+            protocol: parsed.protocol,
+            host: parsed.host,
+            port: parsed.port,
+            status: 'ok',
+            ok: true,
+            latencyMs: tcpRes.latencyMs,
+            method: 'TCP',
+            detail: tcpRes.detail
+        };
+    }
+
+    const canHttpFallback = ['ws', 'httpupgrade', 'xhttp', 'h2', 'grpc', 'http'].includes(parsed.transport)
+        || [80, 443, 8080, 8443, 2052, 2053, 2082, 2083, 2086, 2087, 2095, 2096].includes(parsed.port);
+    if (canHttpFallback) {
+        const httpRes = await httpFallbackProbe(parsed.host, parsed.port, parsed.tls || parsed.port === 443, parsed.sni, parsed.path, 3000);
+        if (httpRes.ok) {
+            return {
+                uri: parsed.uri,
+                name: parsed.name,
+                protocol: parsed.protocol,
+                host: parsed.host,
+                port: parsed.port,
+                status: 'ok',
+                ok: true,
+                latencyMs: httpRes.latencyMs,
+                method: httpRes.method,
+                detail: httpRes.detail
+            };
+        }
+    }
+
+    let diag = tcpRes.detail;
+    if (includeDnsDiag) {
+        const dns = await dohResolve(parsed.host, 2000);
+        if (!dns.ok) diag = `域名解析失败 (${dns.error})`;
+    }
+
+    return {
+        uri: parsed.uri,
+        name: parsed.name,
+        protocol: parsed.protocol,
+        host: parsed.host,
+        port: parsed.port,
+        status: 'fail',
+        ok: false,
+        latencyMs: tcpRes.latencyMs,
+        method: 'TCP',
+        detail: diag
+    };
+}
+
+// ============================================================
+// 节点源解析、抓取、清洗、过滤与自动重命名
+// ============================================================
 function getFilterOptionsFromParams(searchParams, env) {
     return {
         clean: parseBool(searchParams.has('clean') ? searchParams.get('clean') : (env.CLEAN_NODES ?? 'true'), true),
@@ -371,12 +754,11 @@ function parseSourceEntries(mainData, envLinkSub) {
 
     if (mainData) {
         const lines = mainData.split(/[\r\n]+/);
-        for (let rawLine of lines) {
+        for (const rawLine of lines) {
             const line = rawLine.trim();
             if (!line || line.startsWith('#')) continue;
 
             if (/^https?:\/\//i.test(line)) {
-                // 支持 "https://example.com/sub #机场A" 写法作为来源别名
                 const aliasMatch = line.match(/^(https?:\/\/\S+?)(?:\s+#\s*(.+))?$/i);
                 if (aliasMatch) {
                     pushUrlEntry(aliasMatch[1], (aliasMatch[2] || '').trim(), 'KV');
@@ -529,7 +911,7 @@ async function aggregateAndProcessNodes(env, filterOptions) {
     return processNodeItems(rawItems, filterOptions);
 }
 
-async function runHealthCheck(rawInput, env, filterOptions) {
+async function runHealthCheck(rawInput, env, filterOptions, probeManual = true) {
     const { inlineNodes, subEntries } = parseSourceEntries(rawInput, env.LINKSUB || '');
     const sourcesReport = [];
     const totalProtocols = {};
@@ -537,7 +919,13 @@ async function runHealthCheck(rawInput, env, filterOptions) {
     let totalValid = 0;
     let totalFiltered = 0;
 
-    // 1. 统计手动直填节点
+    // 1. 手动直填节点统计 + 真实连通性测活（全量检测时最多自动测前 12 条，防止触及免费版子请求限制）
+    let manualNodesReport = [];
+    let manualAlive = 0;
+    let manualUdp = 0;
+    let manualFailed = 0;
+    let manualSkipped = 0;
+
     if (inlineNodes.length > 0) {
         const inlineProcessed = processNodeItems(
             inlineNodes.map(uri => ({ uri, sourceAlias: '手动节点' })),
@@ -548,25 +936,45 @@ async function runHealthCheck(rawInput, env, filterOptions) {
         totalValid += inlineProcessed.nodes.length;
         totalFiltered += inlineProcessed.filteredCount;
 
+        if (probeManual) {
+            const maxProbe = 12;
+            const toProbe = inlineNodes.slice(0, maxProbe);
+            manualSkipped = Math.max(0, inlineNodes.length - maxProbe);
+            manualNodesReport = await mapWithConcurrency(toProbe, 4, async (uri, idx) => {
+                const probe = await probeManualNode(uri, false);
+                if (probe.status === 'ok') manualAlive++;
+                else if (probe.status === 'udp') manualUdp++;
+                else manualFailed++;
+                return { index: idx, ...probe };
+            });
+        }
+
+        const tcpLatencies = manualNodesReport.filter(n => n.status === 'ok' && n.latencyMs > 0).map(n => n.latencyMs);
+        const avgManualLatency = tcpLatencies.length
+            ? Math.round(tcpLatencies.reduce((a, b) => a + b, 0) / tcpLatencies.length)
+            : 0;
+
         sourcesReport.push({
             name: '手动直填节点',
             url: '',
             origin: 'INLINE',
-            ok: true,
-            status: 200,
-            latencyMs: 0,
+            ok: manualFailed === 0,
+            status: manualFailed === 0 ? 200 : 206,
+            latencyMs: avgManualLatency,
             format: 'URI List',
             rawCount: inlineProcessed.rawCount,
             validCount: inlineProcessed.nodes.length,
             filteredCount: inlineProcessed.filteredCount,
             protocols: inlineProcessed.protocols,
             userinfo: null,
-            error: null
+            error: manualFailed > 0
+                ? `${manualFailed} 个手动节点不可达或格式无效（可用 ${manualAlive}，UDP ${manualUdp}）`
+                : (manualSkipped > 0 ? `已探测前 ${manualNodesReport.length} 条，剩余 ${manualSkipped} 条可点击「测活全部手动节点」分批检测` : null)
         });
     }
 
     // 2. 并发探测全部远程订阅源
-    const remoteResults = await Promise.all(subEntries.map(fetchSingleSubscription));
+    const remoteResults = await mapWithConcurrency(subEntries, 5, fetchSingleSubscription);
     let healthyRemote = 0;
     let totalLatency = 0;
     let latencyCount = 0;
@@ -613,9 +1021,15 @@ async function runHealthCheck(rawInput, env, filterOptions) {
             rawNodes: totalRaw,
             validNodes: totalValid,
             filteredOut: totalFiltered,
-            protocols: totalProtocols
+            protocols: totalProtocols,
+            manualTotal: inlineNodes.length,
+            manualAlive,
+            manualUdp,
+            manualFailed,
+            manualSkipped
         },
-        sources: sourcesReport
+        sources: sourcesReport,
+        manualNodes: manualNodesReport
     };
 }
 
@@ -640,7 +1054,6 @@ function processNodeItems(rawItems, options) {
 
         rawCount++;
 
-        // 原始 URI 精确去重
         if (seenExactUri.has(cleanedLine)) {
             filteredCount++;
             continue;
@@ -650,23 +1063,19 @@ function processNodeItems(rawItems, options) {
         const parsed = extractNodeName(cleanedLine, scheme);
         const nodeName = parsed.name || '';
 
-        // 1. 智能清洗垃圾信息节点
         if (options.clean && DEFAULT_JUNK_NODE_REGEX.test(nodeName)) {
             filteredCount++;
             continue;
         }
-        // 2. 自定义包含过滤
         if (includeRegex && !includeRegex.test(nodeName)) {
             filteredCount++;
             continue;
         }
-        // 3. 自定义排除过滤
         if (excludeRegex && excludeRegex.test(nodeName)) {
             filteredCount++;
             continue;
         }
 
-        // 4. 自动重命名与重名去重
         let outputUri = cleanedLine;
         if (renameMode && renameMode !== 'off') {
             let newName = cleanNodeNameText(nodeName) || `${scheme.toUpperCase()}-Node`;
@@ -676,7 +1085,6 @@ function processNodeItems(rawItems, options) {
                     newName = `[${alias}] ${newName}`;
                 }
             } else if (renameMode !== 'dedup') {
-                // 自定义固定前缀
                 const customPrefix = cleanNodeNameText(renameMode);
                 if (customPrefix && !newName.startsWith(`[${customPrefix}]`)) {
                     newName = `[${customPrefix}] ${newName}`;
@@ -706,7 +1114,6 @@ function detectNodeScheme(line) {
     const lower = line.toLowerCase();
     for (const s of SUPPORTED_NODE_SCHEMES) {
         if (lower.startsWith(s)) {
-            // 排除普通网页链接被当作 http 代理节点（除非带认证或端口）
             if ((s === 'http://' || s === 'https://') && !/@/.test(line)) {
                 return null;
             }
@@ -791,7 +1198,6 @@ function applyNodeName(uri, scheme, newName, parsed) {
 function buildSafeRegex(expr) {
     const raw = (expr || '').trim();
     if (!raw) return null;
-    // 允许用户用中文逗号、英文逗号或竖线分隔关键词，同时兼容直接输入正则
     const normalized = raw.includes('|') ? raw : raw.replace(/[，,]+/g, '|');
     try {
         return new RegExp(normalized, 'i');
@@ -913,7 +1319,7 @@ async function nginx() {
 }
 
 // ============================================================
-// UI 渲染函数（含单链自动适配、节点治理、可视化规则构建器、健康检测）
+// UI 渲染函数：结构化节点编辑器 + 安全测活 + 规则字典 + 可交互分流链路编辑
 // ============================================================
 async function renderUI(request, env, ctx) {
     const url = new URL(request.url);
@@ -942,7 +1348,7 @@ async function renderUI(request, env, ctx) {
         'Streaming', 'Gaming', 'Education', 'Financial', 'Cloud Services', 'Non-China'
     ].map(name => `
         <label class="flex items-center gap-2 bg-slate-50 hover:bg-white border border-slate-200 rounded-lg px-3 py-2 text-xs font-medium text-slate-700 cursor-pointer transition">
-            <input type="checkbox" value="${escapeHtml(name)}" class="rule-check accent-indigo-600" onchange="updateLink()">
+            <input type="checkbox" value="${escapeHtml(name)}" class="rule-check accent-indigo-600" onchange="onBaseRuleCheckboxChange(this)">
             <span>${escapeHtml(name)}</span>
         </label>
     `).join('');
@@ -963,6 +1369,9 @@ async function renderUI(request, env, ctx) {
         .form-select:focus, .form-input:focus, .form-textarea:focus { outline: none; border-color: #6366f1; box-shadow: 0 0 0 3px rgba(99, 102, 241, 0.12); background-color: white; }
         .btn { transition: all 0.18s; }
         .btn:active { transform: scale(0.98); }
+        .chain-line { position: relative; }
+        .chain-line::before { content: ''; position: absolute; left: 13px; top: 26px; bottom: -10px; width: 2px; background: #e2e8f0; }
+        .chain-line:last-child::before { display: none; }
     </style>
 </head>
 <body class="min-h-screen py-6 md:py-8 px-4 text-slate-700">
@@ -993,7 +1402,7 @@ async function renderUI(request, env, ctx) {
                         <i class="fa-solid fa-sliders text-indigo-500"></i> 转换与分流配置
                     </h2>
 
-                    <!-- 目标客户端（支持 UA 单链通用适配） -->
+                    <!-- 目标客户端 -->
                     <div>
                         <label class="block text-sm font-medium text-slate-600 mb-2">目标客户端 (Target)</label>
                         <div class="grid grid-cols-2 sm:grid-cols-5 gap-2">
@@ -1013,7 +1422,7 @@ async function renderUI(request, env, ctx) {
 
                     <hr class="border-slate-100">
 
-                    <!-- 基础分流规则（预设 / 多选） -->
+                    <!-- 基础分流规则 -->
                     <div class="space-y-3">
                         <div class="flex items-center justify-between">
                             <label class="block text-sm font-medium text-slate-600">基础分流规则 (Base Rules)</label>
@@ -1028,15 +1437,15 @@ async function renderUI(request, env, ctx) {
                                 <button type="button" onclick="togglePresetDropdown()" id="presetTrigger" class="w-full flex items-center justify-between bg-white border border-slate-200 hover:border-indigo-300 text-left px-4 py-2.5 rounded-xl text-sm font-medium text-slate-700 transition shadow-sm">
                                     <div>
                                         <p class="text-sm" id="presetLabel">Minimal · 精简模式</p>
-                                        <p class="text-[11px] text-slate-500" id="presetHint">Location:CN · Private · Non-China</p>
+                                        <p class="text-[11px] text-slate-500" id="presetHint">Private · Location:CN · Non-China</p>
                                     </div>
                                     <i class="fa-solid fa-chevron-down text-xs text-slate-400"></i>
                                 </button>
                                 <div id="presetMenu" class="hidden absolute z-20 mt-2 w-full bg-white border border-slate-200 rounded-xl shadow-lg overflow-hidden">
-                                    <button type="button" class="w-full text-left px-4 py-3 hover:bg-indigo-50 transition flex justify-between items-start" onclick="setPreset('minimal','Minimal · 精简模式','Location:CN · Private · Non-China')">
+                                    <button type="button" class="w-full text-left px-4 py-3 hover:bg-indigo-50 transition flex justify-between items-start" onclick="setPreset('minimal','Minimal · 精简模式','Private · Location:CN · Non-China')">
                                         <div>
                                             <p class="text-sm font-semibold text-slate-800">Minimal</p>
-                                            <p class="text-xs text-slate-500">Location:CN, Private, Non-China</p>
+                                            <p class="text-xs text-slate-500">Private, Location:CN, Non-China</p>
                                         </div>
                                         <span class="text-[11px] text-indigo-600 bg-indigo-50 px-2 py-0.5 rounded-full">推荐</span>
                                     </button>
@@ -1044,9 +1453,9 @@ async function renderUI(request, env, ctx) {
                                         <p class="text-sm font-semibold text-slate-800">Balanced</p>
                                         <p class="text-xs text-slate-500">Minimal + Google, Youtube, Github, AI Services, Telegram</p>
                                     </button>
-                                    <button type="button" class="w-full text-left px-4 py-3 hover:bg-indigo-50 transition" onclick="setPreset('comprehensive','Comprehensive · 全量模式','包含全部可用规则')">
+                                    <button type="button" class="w-full text-left px-4 py-3 hover:bg-indigo-50 transition" onclick="setPreset('comprehensive','Comprehensive · 全量模式','包含全部 18 项内置分流规则')">
                                         <p class="text-sm font-semibold text-slate-800">Comprehensive</p>
-                                        <p class="text-xs text-slate-500">包含全部可用规则</p>
+                                        <p class="text-xs text-slate-500">包含全部 18 项内置分流规则</p>
                                     </button>
                                 </div>
                                 <input type="hidden" id="selectedRules" value="minimal">
@@ -1054,7 +1463,7 @@ async function renderUI(request, env, ctx) {
                         </div>
 
                         <div id="multi-area" class="hidden space-y-2.5">
-                            <p class="text-xs text-slate-500">勾选任意组合，自由拼装基础规则清单</p>
+                            <p class="text-xs text-slate-500">勾选任意组合，自由拼装基础规则清单（可在右侧分流链路中调整顺序）</p>
                             <div class="grid grid-cols-2 sm:grid-cols-3 gap-2">
                                 ${ruleCheckboxesHtml}
                             </div>
@@ -1063,8 +1472,8 @@ async function renderUI(request, env, ctx) {
 
                     <hr class="border-slate-100">
 
-                    <!-- 可视化 + JSON 双模式自定义规则（与基础规则可叠加） -->
-                    <div class="space-y-3">
+                    <!-- 可视化 + 规则字典 + JSON 双模式自定义规则 -->
+                    <div id="customRulesSection" class="space-y-3">
                         <div class="flex flex-wrap items-center justify-between gap-2">
                             <div class="flex items-center gap-2">
                                 <label class="text-sm font-medium text-slate-600">自定义叠加规则 (Custom Rules)</label>
@@ -1079,8 +1488,8 @@ async function renderUI(request, env, ctx) {
                                         <i class="fa-solid fa-code mr-1"></i>JSON
                                     </button>
                                 </div>
-                                <label class="flex items-center gap-1.5 cursor-pointer select-none">
-                                    <input type="checkbox" id="pinCheck" class="rounded accent-indigo-600" onchange="updateLink()">
+                                <label class="flex items-center gap-1.5 cursor-pointer select-none" title="开启后自定义规则排在基础规则之前优先匹配">
+                                    <input type="checkbox" id="pinCheck" class="rounded accent-indigo-600" onchange="onPinToggle(this.checked)">
                                     <span class="text-xs font-medium text-slate-600">置顶 (Pin)</span>
                                 </label>
                             </div>
@@ -1090,10 +1499,13 @@ async function renderUI(request, env, ctx) {
                         <div class="flex flex-wrap items-center gap-1.5">
                             <span class="text-[11px] text-slate-400 mr-0.5">快捷模板:</span>
                             <button type="button" onclick="addRuleTemplate('ai')" class="text-[11px] px-2.5 py-1 rounded-full bg-indigo-50 text-indigo-600 hover:bg-indigo-100 border border-indigo-100 transition">+ AI 专属</button>
+                            <button type="button" onclick="addRuleTemplate('streaming')" class="text-[11px] px-2.5 py-1 rounded-full bg-purple-50 text-purple-700 hover:bg-purple-100 border border-purple-100 transition">+ 流媒体解锁</button>
                             <button type="button" onclick="addRuleTemplate('media')" class="text-[11px] px-2.5 py-1 rounded-full bg-emerald-50 text-emerald-700 hover:bg-emerald-100 border border-emerald-100 transition">+ 自建/Emby</button>
+                            <button type="button" onclick="addRuleTemplate('gaming')" class="text-[11px] px-2.5 py-1 rounded-full bg-sky-50 text-sky-700 hover:bg-sky-100 border border-sky-100 transition">+ 游戏平台</button>
+                            <button type="button" onclick="addRuleTemplate('ads')" class="text-[11px] px-2.5 py-1 rounded-full bg-rose-50 text-rose-700 hover:bg-rose-100 border border-rose-100 transition">+ 广告拦截</button>
                             <button type="button" onclick="addRuleTemplate('direct')" class="text-[11px] px-2.5 py-1 rounded-full bg-amber-50 text-amber-700 hover:bg-amber-100 border border-amber-100 transition">+ 私有/内网</button>
                             <button type="button" onclick="addEmptyRule()" class="text-[11px] px-2.5 py-1 rounded-full bg-slate-100 text-slate-600 hover:bg-slate-200 border border-slate-200 transition ml-auto">
-                                <i class="fa-solid fa-plus mr-1"></i>新建规则
+                                <i class="fa-solid fa-plus mr-1"></i>新建空白规则
                             </button>
                         </div>
 
@@ -1101,7 +1513,7 @@ async function renderUI(request, env, ctx) {
                         <div id="custom-visual-view" class="space-y-2">
                             <div id="customRuleList" class="space-y-2"></div>
                             <div id="customRuleEmpty" class="text-center py-5 border border-dashed border-slate-300 rounded-xl bg-slate-50/60">
-                                <p class="text-xs text-slate-400">暂无自定义规则，将仅使用上方基础分流规则；点击上方胶囊可快速叠加</p>
+                                <p class="text-xs text-slate-400">暂无自定义规则，将仅使用上方基础分流规则；点击上方快捷模板或「新建空白规则」可打开内置规则字典选取</p>
                             </div>
                         </div>
 
@@ -1231,49 +1643,128 @@ async function renderUI(request, env, ctx) {
                     </details>
                 </div>
 
-                <!-- 2. 节点源管理与健康检测（仅管理员可见） -->
+                <!-- 2. 节点源可视化编辑器 + 真实测活（仅管理员可见） -->
                 <div class="glass-card rounded-2xl p-5 md:p-6 space-y-4 ${ctx.isAdmin ? '' : 'hidden'}">
                     <div class="flex flex-wrap items-center justify-between gap-2">
                         <div>
                             <h2 class="text-lg font-semibold flex items-center gap-2 text-slate-800">
-                                <i class="fa-solid fa-server text-indigo-500"></i> 节点源与健康检测
+                                <i class="fa-solid fa-server text-indigo-500"></i> 节点源管理与可用性检测
                             </h2>
-                            <p class="text-[11px] text-slate-400 mt-0.5">支持每行一个节点 URI 或订阅 URL；URL 末尾加 <code class="bg-slate-100 px-1 rounded">#别名</code> 可用于自动重命名前缀</p>
+                            <p id="sourceStatsText" class="text-[11px] text-slate-400 mt-0.5">正在解析节点源...</p>
                         </div>
-                        <div class="flex items-center gap-2">
-                            <button type="button" onclick="runHealthCheckUI()" id="checkBtn" class="btn text-xs bg-emerald-50 hover:bg-emerald-100 text-emerald-700 border border-emerald-200 px-3.5 py-2 rounded-lg font-medium flex items-center gap-1.5">
-                                <i class="fa-solid fa-heart-pulse"></i><span>健康检测与统计</span>
+                        <div class="flex flex-wrap items-center gap-2">
+                            <div class="flex bg-slate-100 p-0.5 rounded-lg">
+                                <button type="button" onclick="switchNodeEditorView('visual')" id="ne-btn-visual" class="px-2.5 py-1 rounded-md text-xs font-medium bg-white text-indigo-600 shadow-sm transition">
+                                    <i class="fa-solid fa-list-check mr-1"></i>可视化
+                                </button>
+                                <button type="button" onclick="switchNodeEditorView('raw')" id="ne-btn-raw" class="px-2.5 py-1 rounded-md text-xs font-medium text-slate-500 hover:text-slate-700 transition">
+                                    <i class="fa-solid fa-file-lines mr-1"></i>源码
+                                </button>
+                            </div>
+                            <button type="button" onclick="runHealthCheckUI()" id="checkBtn" class="btn text-xs bg-emerald-50 hover:bg-emerald-100 text-emerald-700 border border-emerald-200 px-3 py-1.5 rounded-lg font-medium flex items-center gap-1.5">
+                                <i class="fa-solid fa-heart-pulse"></i><span>全量健康检测</span>
                             </button>
-                            <button type="button" onclick="saveNodes()" id="saveBtn" class="btn text-xs bg-indigo-600 hover:bg-indigo-700 text-white px-4 py-2 rounded-lg font-medium shadow-sm shadow-indigo-200 flex items-center gap-1.5 ${ctx.hasKV ? '' : 'opacity-50 cursor-not-allowed'}" ${ctx.hasKV ? '' : 'disabled title="未绑定 KV 命名空间"'}>
-                                <i class="fa-solid fa-floppy-disk"></i><span>保存内容</span>
+                            <button type="button" onclick="saveNodes()" id="saveBtn" class="btn text-xs bg-indigo-600 hover:bg-indigo-700 text-white px-3.5 py-1.5 rounded-lg font-medium shadow-sm shadow-indigo-200 flex items-center gap-1.5 ${ctx.hasKV ? '' : 'opacity-50 cursor-not-allowed'}" ${ctx.hasKV ? '' : 'disabled title="未绑定 KV 命名空间"'}>
+                                <i class="fa-solid fa-floppy-disk"></i><span>保存</span>
                             </button>
                         </div>
                     </div>
 
                     ${ctx.hasKV ? '' : '<div class="text-xs text-amber-700 bg-amber-50 border border-amber-200 rounded-xl px-3.5 py-2.5"><i class="fa-solid fa-triangle-exclamation mr-1.5"></i>当前 Worker 未绑定名为 <code>KV</code> 的命名空间，在线保存功能已禁用（仍可使用环境变量 LINKSUB 或在线健康检测）。</div>'}
 
-                    <textarea id="nodeContent" class="form-textarea h-56 font-mono text-xs leading-relaxed" placeholder="https://example.com/sub1 #机场A&#10;https://example.com/sub2 #备用节点&#10;vless://...&#10;vmess://...">${safeContent}</textarea>
+                    <!-- 视图 A：结构化可视化节点源编辑器 -->
+                    <div id="node-visual-editor" class="space-y-3">
+                        <div class="flex flex-wrap items-center gap-2 bg-slate-50 border border-slate-200 rounded-xl p-2.5">
+                            <button type="button" onclick="toggleQuickAdd('sub')" class="text-xs px-2.5 py-1.5 rounded-lg bg-white hover:bg-indigo-50 text-indigo-600 border border-slate-200 font-medium transition">
+                                <i class="fa-solid fa-link mr-1"></i>+ 订阅源
+                            </button>
+                            <button type="button" onclick="toggleQuickAdd('node')" class="text-xs px-2.5 py-1.5 rounded-lg bg-white hover:bg-emerald-50 text-emerald-700 border border-slate-200 font-medium transition">
+                                <i class="fa-solid fa-network-wired mr-1"></i>+ 手动节点
+                            </button>
+                            <button type="button" onclick="probeAllManualNodes()" id="probeManualAllBtn" class="text-xs px-2.5 py-1.5 rounded-lg bg-white hover:bg-sky-50 text-sky-700 border border-slate-200 font-medium transition">
+                                <i class="fa-solid fa-stethoscope mr-1"></i>测活全部手动节点
+                            </button>
+                            <button type="button" onclick="dedupSourceEntries()" class="text-xs px-2 py-1.5 rounded-lg bg-white hover:bg-slate-100 text-slate-600 border border-slate-200 transition" title="移除重复的订阅链接或节点 URI">
+                                <i class="fa-solid fa-clone mr-1"></i>去重
+                            </button>
+                            <button type="button" onclick="removeDeadManualNodes()" id="cleanDeadBtn" class="hidden text-xs px-2.5 py-1.5 rounded-lg bg-rose-50 hover:bg-rose-100 text-rose-600 border border-rose-200 font-medium transition">
+                                <i class="fa-solid fa-broom mr-1"></i>清理失效节点
+                            </button>
+                            ${ctx.hasKV ? '<button type="button" onclick="restoreBackupKV()" class="text-xs px-2 py-1.5 rounded-lg bg-white hover:bg-amber-50 text-amber-700 border border-slate-200 transition ml-auto" title="从 KV 恢复上一保存版本"><i class="fa-solid fa-clock-rotate-left mr-1"></i>恢复备份</button>' : ''}
+                        </div>
+
+                        <div id="quickAddSubBox" class="hidden bg-indigo-50/60 border border-indigo-200 rounded-xl p-3 space-y-2">
+                            <div class="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                                <input id="newSubUrl" type="url" class="form-input bg-white text-xs sm:col-span-2 font-mono" placeholder="https://example.com/sub">
+                                <input id="newSubAlias" type="text" class="form-input bg-white text-xs" placeholder="来源别名（可选，如 机场A）">
+                            </div>
+                            <div class="flex justify-end gap-2">
+                                <button type="button" onclick="toggleQuickAdd('none')" class="text-xs px-3 py-1 rounded-lg text-slate-500 hover:bg-white">取消</button>
+                                <button type="button" onclick="confirmAddSub()" class="text-xs px-3.5 py-1 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white font-medium">确认添加</button>
+                            </div>
+                        </div>
+
+                        <div id="quickAddNodeBox" class="hidden bg-emerald-50/60 border border-emerald-200 rounded-xl p-3 space-y-2">
+                            <textarea id="newNodesInput" rows="3" class="form-textarea bg-white text-xs font-mono" placeholder="粘贴一条或多条节点 URI（vless://, vmess://, trojan://, hy2://, ss://...），或直接粘贴 Base64 节点列表，每行一条"></textarea>
+                            <div class="flex items-center justify-between gap-2">
+                                <span class="text-[11px] text-emerald-700">支持自动识别 Base64 批量解码与去重</span>
+                                <div class="flex gap-2">
+                                    <button type="button" onclick="toggleQuickAdd('none')" class="text-xs px-3 py-1 rounded-lg text-slate-500 hover:bg-white">取消</button>
+                                    <button type="button" onclick="confirmAddNodes()" class="text-xs px-3.5 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white font-medium">解析并添加</button>
+                                </div>
+                            </div>
+                        </div>
+
+                        <div class="flex flex-wrap items-center gap-2">
+                            <div class="relative flex-1 min-w-[160px]">
+                                <i class="fa-solid fa-magnifying-glass text-slate-400 text-xs absolute left-3 top-1/2 -translate-y-1/2"></i>
+                                <input id="nodeSearchInput" type="text" class="form-input !pl-8 !py-1.5 text-xs bg-white" placeholder="搜索节点名、主机、协议或订阅源..." oninput="renderNodeSourceList()">
+                            </div>
+                            <div class="flex bg-slate-100 p-0.5 rounded-lg text-[11px]">
+                                <button type="button" onclick="setSourceFilter('all')" id="sf-all" class="px-2.5 py-1 rounded-md bg-white text-indigo-600 font-medium shadow-sm">全部</button>
+                                <button type="button" onclick="setSourceFilter('sub')" id="sf-sub" class="px-2.5 py-1 rounded-md text-slate-500">订阅源</button>
+                                <button type="button" onclick="setSourceFilter('node')" id="sf-node" class="px-2.5 py-1 rounded-md text-slate-500">手动节点</button>
+                                <button type="button" onclick="setSourceFilter('disabled')" id="sf-disabled" class="px-2.5 py-1 rounded-md text-slate-500">已停用</button>
+                            </div>
+                        </div>
+
+                        <div id="nodeSourceList" class="space-y-2 max-h-[420px] overflow-y-auto pr-1"></div>
+                    </div>
+
+                    <!-- 视图 B：原始文本编辑区 -->
+                    <div id="node-raw-editor" class="hidden space-y-2">
+                        <p class="text-[11px] text-slate-400">支持每行一个节点 URI 或订阅 URL；URL 末尾加 <code class="bg-slate-100 px-1 rounded">#别名</code> 可用于自动重命名前缀，行首加 <code class="bg-slate-100 px-1 rounded">#</code> 表示停用注释。</p>
+                        <textarea id="nodeContent" class="form-textarea h-64 font-mono text-xs leading-relaxed" placeholder="https://example.com/sub1 #机场A&#10;https://example.com/sub2 #备用节点&#10;vless://...&#10;vmess://..." oninput="onRawNodeTextareaInput()">${safeContent}</textarea>
+                    </div>
+
                     <p id="saveMsg" class="text-right text-xs h-4 font-medium"></p>
 
                     <!-- 健康检测与节点统计报告面板 -->
                     <div id="healthPanel" class="hidden border-t border-slate-100 pt-4 space-y-4">
                         <div class="flex items-center justify-between">
                             <h3 class="text-sm font-semibold text-slate-700 flex items-center gap-2">
-                                <i class="fa-solid fa-chart-pie text-emerald-500"></i> 订阅源健康与节点统计报告
+                                <i class="fa-solid fa-chart-pie text-emerald-500"></i> 订阅源与手动节点健康报告
                             </h3>
                             <span id="healthCheckedAt" class="text-[11px] text-slate-400"></span>
                         </div>
 
                         <div id="healthSummaryGrid" class="grid grid-cols-2 sm:grid-cols-4 gap-2.5"></div>
                         <div id="healthProtocolsBar" class="flex flex-wrap items-center gap-1.5"></div>
-                        <div id="healthSourceList" class="space-y-2 max-h-80 overflow-y-auto pr-1"></div>
+                        <div id="healthSourceList" class="space-y-2 max-h-64 overflow-y-auto pr-1"></div>
+                        <div id="healthManualDetailWrap" class="hidden space-y-2">
+                            <p class="text-xs font-semibold text-slate-600 flex items-center gap-1.5">
+                                <i class="fa-solid fa-stethoscope text-sky-500"></i> 手动直填节点逐条探测结果
+                            </p>
+                            <div id="healthManualDetailList" class="space-y-1.5 max-h-60 overflow-y-auto pr-1"></div>
+                        </div>
                     </div>
                 </div>
             </div>
 
-            <!-- 右侧订阅生成卡片 -->
+            <!-- 右侧：订阅链接卡片 + 可交互最终分流规则链路 -->
             <div class="lg:col-span-5 space-y-6">
-                <div class="glass-card rounded-2xl p-6 sticky top-6 border-t-4 border-t-indigo-500">
+                <!-- 订阅生成卡片 -->
+                <div class="glass-card rounded-2xl p-6 border-t-4 border-t-indigo-500">
                     <div class="flex items-center justify-between mb-5">
                         <div>
                             <h2 class="text-lg font-bold text-slate-800">订阅链接就绪</h2>
@@ -1309,7 +1800,6 @@ async function renderUI(request, env, ctx) {
                             <span>一键导入到客户端</span>
                         </a>
 
-                        <!-- 单链通用模式下的多客户端快捷导入栏 -->
                         <div id="quickImportRow" class="grid grid-cols-3 gap-2 pt-1">
                             <a id="quickClash" href="#" class="text-center text-xs py-2 rounded-lg bg-slate-50 hover:bg-indigo-50 hover:text-indigo-600 border border-slate-200 transition font-medium">导入 Clash</a>
                             <a id="quickSingbox" href="#" class="text-center text-xs py-2 rounded-lg bg-slate-50 hover:bg-indigo-50 hover:text-indigo-600 border border-slate-200 transition font-medium">导入 Sing-Box</a>
@@ -1328,6 +1818,88 @@ async function renderUI(request, env, ctx) {
                         </div>
                     </div>
                 </div>
+
+                <!-- 可交互最终分流规则链路可视化面板 -->
+                <div class="glass-card rounded-2xl p-5 space-y-3.5 sticky top-6">
+                    <div class="flex items-center justify-between gap-2">
+                        <div>
+                            <h2 class="text-base font-bold text-slate-800 flex items-center gap-2">
+                                <i class="fa-solid fa-diagram-project text-indigo-500"></i> 最终分流规则链路
+                            </h2>
+                            <p class="text-[11px] text-slate-400 mt-0.5">支持直接调整匹配顺序、增删基础/自定义规则</p>
+                        </div>
+                        <span id="chainTotalBadge" class="text-[11px] font-semibold px-2.5 py-0.5 rounded-full bg-indigo-50 text-indigo-600 shrink-0">0 级链路</span>
+                    </div>
+
+                    <!-- 链路快捷增删与置顶工具栏 -->
+                    <div class="flex flex-wrap items-center gap-1.5 bg-slate-50 border border-slate-200 rounded-xl p-2">
+                        <button type="button" onclick="toggleChainAddPanel('base')" id="chainAddBaseBtn" class="text-[11px] px-2.5 py-1 rounded-lg bg-white hover:bg-indigo-50 text-indigo-600 border border-slate-200 font-medium transition">
+                            <i class="fa-solid fa-plus mr-1"></i>添加基础规则
+                        </button>
+                        <button type="button" onclick="toggleChainAddPanel('custom')" id="chainAddCustomBtn" class="text-[11px] px-2.5 py-1 rounded-lg bg-white hover:bg-purple-50 text-purple-700 border border-slate-200 font-medium transition">
+                            <i class="fa-solid fa-wand-magic-sparkles mr-1"></i>新增自定义规则
+                        </button>
+                        <label class="flex items-center gap-1 text-[11px] font-medium text-slate-600 cursor-pointer ml-auto px-2 py-1 rounded-lg bg-white border border-slate-200" title="开启后自定义规则排在基础规则之前">
+                            <input type="checkbox" id="chainPinCheck" class="accent-purple-600" onchange="onPinToggle(this.checked)">
+                            <span>自定义置顶</span>
+                        </label>
+                    </div>
+
+                    <!-- 链路内快捷添加：基础规则选择器 -->
+                    <div id="chainAddBasePanel" class="hidden bg-indigo-50/60 border border-indigo-200 rounded-xl p-3 space-y-2">
+                        <div class="flex items-center justify-between">
+                            <span class="text-[11px] font-semibold text-indigo-700">点击添加未启用的内置基础规则：</span>
+                            <button type="button" onclick="toggleChainAddPanel('none')" class="text-[11px] text-slate-400 hover:text-slate-600">收起</button>
+                        </div>
+                        <div id="chainAvailableBaseChips" class="flex flex-wrap gap-1.5"></div>
+                    </div>
+
+                    <!-- 链路内快捷添加：自定义规则表单 -->
+                    <div id="chainAddCustomPanel" class="hidden bg-purple-50/60 border border-purple-200 rounded-xl p-3 space-y-2">
+                        <div class="flex items-center justify-between">
+                            <span class="text-[11px] font-semibold text-purple-700">快速新增自定义规则到链路：</span>
+                            <button type="button" onclick="toggleChainAddPanel('none')" class="text-[11px] text-slate-400 hover:text-slate-600">收起</button>
+                        </div>
+                        <div class="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                            <input id="chainNewName" type="text" class="form-input !py-1.5 !px-2.5 text-xs bg-white" placeholder="规则名称（如 AI 专属）">
+                            <input id="chainNewSite" type="text" class="form-input !py-1.5 !px-2.5 text-xs font-mono bg-white" placeholder="Geosite（如 openai,netflix）">
+                            <input id="chainNewSuffix" type="text" class="form-input !py-1.5 !px-2.5 text-xs font-mono bg-white" placeholder="域名后缀（如 claude.ai）">
+                            <input id="chainNewCidr" type="text" class="form-input !py-1.5 !px-2.5 text-xs font-mono bg-white" placeholder="关键词或 IP 段（可选）">
+                        </div>
+                        <div class="flex flex-wrap items-center gap-1 pt-0.5">
+                            <span class="text-[10px] text-slate-400">快速填入 Site:</span>
+                            <button type="button" onclick="appendChainQuickSite('openai,anthropic')" class="text-[10px] px-1.5 py-0.5 rounded bg-white border border-purple-200 text-purple-700 hover:bg-purple-100">openai</button>
+                            <button type="button" onclick="appendChainQuickSite('netflix,disney')" class="text-[10px] px-1.5 py-0.5 rounded bg-white border border-purple-200 text-purple-700 hover:bg-purple-100">netflix</button>
+                            <button type="button" onclick="appendChainQuickSite('telegram')" class="text-[10px] px-1.5 py-0.5 rounded bg-white border border-purple-200 text-purple-700 hover:bg-purple-100">telegram</button>
+                            <button type="button" onclick="appendChainQuickSite('steam,epicgames')" class="text-[10px] px-1.5 py-0.5 rounded bg-white border border-purple-200 text-purple-700 hover:bg-purple-100">steam</button>
+                            <button type="button" onclick="appendChainQuickSite('category-ads-all')" class="text-[10px] px-1.5 py-0.5 rounded bg-white border border-purple-200 text-purple-700 hover:bg-purple-100">广告拦截</button>
+                            <button type="button" onclick="confirmAddCustomFromChain()" class="text-xs px-3 py-1 rounded-lg bg-purple-600 hover:bg-purple-700 text-white font-medium ml-auto">添加到链路</button>
+                        </div>
+                    </div>
+
+                    <!-- 节点预处理流水线 -->
+                    <div class="bg-slate-50 border border-slate-200 rounded-xl p-2.5 space-y-1.5">
+                        <p class="text-[11px] font-semibold text-slate-500">节点预处理链路</p>
+                        <div id="nodePipelineBadges" class="flex flex-wrap items-center gap-1.5 text-[11px]"></div>
+                    </div>
+
+                    <!-- 规则命中模拟器 -->
+                    <div class="space-y-1.5">
+                        <div class="relative">
+                            <i class="fa-solid fa-flask text-indigo-400 text-xs absolute left-3 top-1/2 -translate-y-1/2"></i>
+                            <input id="routeSimInput" type="text" class="form-input !pl-8 !py-1.5 text-xs bg-slate-50 focus:bg-white font-mono"
+                                placeholder="输入域名或 IP 模拟命中（如 chatgpt.com / bilibili.com / 192.168.1.1）"
+                                oninput="renderRoutingChain()">
+                        </div>
+                        <div id="routeSimResult" class="hidden text-xs rounded-lg px-3 py-2 border"></div>
+                    </div>
+
+                    <!-- 优先级/冲突提示 -->
+                    <div id="chainNoticeBox" class="hidden text-[11px] rounded-xl px-3 py-2 border"></div>
+
+                    <!-- 规则匹配链路时间轴（每项可直接上下移动与删除） -->
+                    <div id="routingChainList" class="space-y-2 max-h-[460px] overflow-y-auto pr-1"></div>
+                </div>
             </div>
         </div>
     </div>
@@ -1337,14 +1909,166 @@ async function renderUI(request, env, ctx) {
         const CUSTOM_STORAGE_KEY = 'sublink_custom_rules_v2';
 
         let baseRuleMode = 'preset';
+        let baseRulesOrder = ['Private', 'Location:CN', 'Non-China'];
         let isQRVisible = false;
         let copyTimer = null;
         let customRulesState = [];
+        let nodeEditorView = 'visual';
+        let sourceFilter = 'all';
+        let sourceItems = [];
+        let nodeProbeCache = {};
+        let openPickerKey = '';
+        let chainAddMode = 'none';
+
+        const ALL_BASE_RULES = [
+            'Ad Block', 'Private', 'AI Services', 'Bilibili', 'Youtube', 'Google',
+            'Telegram', 'Github', 'Microsoft', 'Apple', 'Social Media', 'Streaming',
+            'Gaming', 'Education', 'Financial', 'Cloud Services', 'Location:CN', 'Non-China'
+        ];
+
+        const RULE_CATALOG = {
+            site: [
+                { cat: 'AI 与开发', items: [
+                    { v: 'openai', l: 'OpenAI / ChatGPT' },
+                    { v: 'anthropic', l: 'Anthropic / Claude' },
+                    { v: 'google-gemini', l: 'Google Gemini' },
+                    { v: 'perplexity', l: 'Perplexity' },
+                    { v: 'github', l: 'GitHub' },
+                    { v: 'gitlab', l: 'GitLab' },
+                    { v: 'docker', l: 'Docker' },
+                    { v: 'huggingface', l: 'HuggingFace' }
+                ]},
+                { cat: '流媒体与视频', items: [
+                    { v: 'youtube', l: 'YouTube' },
+                    { v: 'netflix', l: 'Netflix' },
+                    { v: 'disney', l: 'Disney+' },
+                    { v: 'spotify', l: 'Spotify' },
+                    { v: 'tiktok', l: 'TikTok' },
+                    { v: 'bilibili', l: 'Bilibili' },
+                    { v: 'bahamut', l: '巴哈姆特' },
+                    { v: 'hbo', l: 'HBO / Max' },
+                    { v: 'primevideo', l: 'Prime Video' },
+                    { v: 'twitch', l: 'Twitch' }
+                ]},
+                { cat: '社交通讯', items: [
+                    { v: 'telegram', l: 'Telegram' },
+                    { v: 'twitter', l: 'X / Twitter' },
+                    { v: 'discord', l: 'Discord' },
+                    { v: 'instagram', l: 'Instagram' },
+                    { v: 'facebook', l: 'Facebook' },
+                    { v: 'whatsapp', l: 'WhatsApp' },
+                    { v: 'reddit', l: 'Reddit' },
+                    { v: 'line', l: 'LINE' }
+                ]},
+                { cat: '大厂与云服务', items: [
+                    { v: 'google', l: 'Google' },
+                    { v: 'apple', l: 'Apple' },
+                    { v: 'microsoft', l: 'Microsoft' },
+                    { v: 'amazon', l: 'Amazon' },
+                    { v: 'cloudflare', l: 'Cloudflare' },
+                    { v: 'bing', l: 'Bing' },
+                    { v: 'paypal', l: 'PayPal' }
+                ]},
+                { cat: '游戏平台', items: [
+                    { v: 'steam', l: 'Steam' },
+                    { v: 'epicgames', l: 'Epic Games' },
+                    { v: 'sony', l: 'PlayStation' },
+                    { v: 'nintendo', l: 'Nintendo' },
+                    { v: 'ea', l: 'EA' }
+                ]},
+                { cat: '地域 / 直连 / 拦截', items: [
+                    { v: 'cn', l: '中国大陆域名' },
+                    { v: 'private', l: '私有局域网域名' },
+                    { v: 'geolocation-!cn', l: '非中国大陆域名' },
+                    { v: 'category-ads-all', l: '全量广告拦截' },
+                    { v: 'category-scholar-!cn', l: '海外学术资源' }
+                ]}
+            ],
+            ip: [
+                { cat: '常用 GeoIP 集合', items: [
+                    { v: 'cn', l: '中国大陆 IP' },
+                    { v: 'private', l: '私有内网 IP' },
+                    { v: 'telegram', l: 'Telegram IP' },
+                    { v: 'google', l: 'Google IP' },
+                    { v: 'netflix', l: 'Netflix IP' },
+                    { v: 'twitter', l: 'Twitter IP' },
+                    { v: 'cloudflare', l: 'Cloudflare IP' },
+                    { v: 'hk', l: '香港 IP' },
+                    { v: 'tw', l: '台湾 IP' },
+                    { v: 'jp', l: '日本 IP' },
+                    { v: 'sg', l: '新加坡 IP' },
+                    { v: 'us', l: '美国 IP' }
+                ]}
+            ],
+            protocol: [
+                { cat: '可匹配流量协议', items: [
+                    { v: 'quic', l: 'QUIC (HTTP/3)' },
+                    { v: 'bittorrent', l: 'BitTorrent (BT)' },
+                    { v: 'dns', l: 'DNS' },
+                    { v: 'tls', l: 'TLS' },
+                    { v: 'http', l: 'HTTP' },
+                    { v: 'ssh', l: 'SSH' }
+                ]}
+            ]
+        };
+
+        const PRESET_RULES_MAP = {
+            minimal: ['Private', 'Location:CN', 'Non-China'],
+            balanced: ['Private', 'AI Services', 'Youtube', 'Google', 'Telegram', 'Github', 'Location:CN', 'Non-China'],
+            comprehensive: ALL_BASE_RULES.slice()
+        };
+
+        const BASE_RULE_META = {
+            'Ad Block':       { action: 'REJECT 拦截', actionType: 'reject', desc: 'geosite: category-ads-all', sample: ['doubleclick.net', 'googlesyndication.com', 'adservice'] },
+            'Private':        { action: 'DIRECT 直连', actionType: 'direct', desc: 'geosite/geoip: private (局域网)', sample: ['localhost', '.local', '.lan', '192.168.', '10.', '172.16.', '127.0.0.1'] },
+            'AI Services':    { action: '独立分流组 (PROXY)', actionType: 'group', desc: 'OpenAI · Claude · Gemini · Perplexity', sample: ['openai.com', 'chatgpt.com', 'claude.ai', 'anthropic.com', 'gemini.google.com', 'perplexity.ai'] },
+            'Bilibili':       { action: '独立分流组 (直连/港台)', actionType: 'group', desc: 'geosite: bilibili', sample: ['bilibili.com', 'b23.tv', 'hdslb.com'] },
+            'Youtube':        { action: '独立分流组 (PROXY)', actionType: 'group', desc: 'geosite: youtube', sample: ['youtube.com', 'youtu.be', 'googlevideo.com'] },
+            'Google':         { action: '独立分流组 (PROXY)', actionType: 'group', desc: 'geosite/geoip: google', sample: ['google.com', 'googleapis.com', 'gstatic.com', 'gmail.com'] },
+            'Telegram':       { action: '独立分流组 (PROXY)', actionType: 'group', desc: 'geosite/geoip: telegram', sample: ['telegram.org', 't.me', 'telegra.ph'] },
+            'Github':         { action: '独立分流组 (PROXY)', actionType: 'group', desc: 'geosite: github', sample: ['github.com', 'githubusercontent.com', 'github.io'] },
+            'Microsoft':      { action: '独立分流组 (PROXY/直连)', actionType: 'group', desc: 'geosite: microsoft', sample: ['microsoft.com', 'live.com', 'office.com', 'bing.com'] },
+            'Apple':          { action: '独立分流组 (直连/PROXY)', actionType: 'group', desc: 'geosite: apple', sample: ['apple.com', 'icloud.com', 'mzstatic.com'] },
+            'Social Media':   { action: '独立分流组 (PROXY)', actionType: 'group', desc: 'X · Instagram · Facebook · Discord · Reddit', sample: ['x.com', 'twitter.com', 'instagram.com', 'facebook.com', 'discord.com', 'reddit.com'] },
+            'Streaming':      { action: '独立分流组 (PROXY)', actionType: 'group', desc: 'Netflix · Disney+ · Spotify · TikTok · HBO', sample: ['netflix.com', 'disneyplus.com', 'spotify.com', 'tiktok.com', 'hbo.com'] },
+            'Gaming':         { action: '独立分流组 (PROXY)', actionType: 'group', desc: 'Steam · Epic · PlayStation · Nintendo', sample: ['steampowered.com', 'steamcommunity.com', 'epicgames.com', 'nintendo.com'] },
+            'Education':      { action: '独立分流组 (PROXY)', actionType: 'group', desc: 'category-scholar-!cn 海外学术', sample: ['arxiv.org', 'ieee.org', 'springer.com', 'nature.com'] },
+            'Financial':      { action: '独立分流组 (PROXY)', actionType: 'group', desc: 'PayPal · Visa · 常见海外金融', sample: ['paypal.com', 'stripe.com', 'wise.com'] },
+            'Cloud Services': { action: '独立分流组 (PROXY)', actionType: 'group', desc: 'AWS · Cloudflare · Oracle · Azure', sample: ['amazonaws.com', 'cloudflare.com', 'azure.com', 'vercel.com'] },
+            'Location:CN':    { action: 'DIRECT 直连', actionType: 'direct', desc: 'geosite/geoip: cn (中国大陆)', sample: ['.cn', 'baidu.com', 'qq.com', 'weixin.qq.com', 'taobao.com', 'jd.com', 'zhihu.com', '163.com', 'aliyun.com'] },
+            'Non-China':      { action: 'PROXY 节点选择', actionType: 'proxy', desc: 'geosite: geolocation-!cn (海外通用)', sample: ['wikipedia.org', 'medium.com', 'stackoverflow.com'] }
+        };
 
         const RULE_TEMPLATES = {
-            ai: { name: 'AI 专属', site: 'openai,anthropic,google-gemini', domain_suffix: 'claude.ai,chatgpt.com,perplexity.ai' },
-            media: { name: '自建 Emby', domain_suffix: 'emby.example.com', domain_keyword: 'emby' },
-            direct: { name: '私有内网', ip_cidr: '10.0.0.0/8,192.168.0.0/16', domain_suffix: 'corp.local' }
+            ai:        { name: 'AI 专属', site: 'openai,anthropic,google-gemini', domain_suffix: 'claude.ai,chatgpt.com,perplexity.ai' },
+            streaming: { name: '流媒体解锁', site: 'netflix,disney,spotify,tiktok', domain_suffix: 'bahamut.com.tw' },
+            media:     { name: '自建 Emby', domain_suffix: 'emby.example.com', domain_keyword: 'emby' },
+            gaming:    { name: '游戏加速', site: 'steam,epicgames,nintendo', domain_keyword: 'steamcontent' },
+            ads:       { name: '广告拦截', site: 'category-ads-all', domain_keyword: 'adservice,analytics' },
+            direct:    { name: '私有内网', ip_cidr: '10.0.0.0/8,192.168.0.0/16', domain_suffix: 'corp.local' }
+        };
+
+        const SITE_SAMPLE_DOMAINS = {
+            openai: ['openai.com', 'chatgpt.com', 'oaistatic.com'],
+            anthropic: ['anthropic.com', 'claude.ai'],
+            'google-gemini': ['gemini.google.com', 'aistudio.google.com'],
+            perplexity: ['perplexity.ai'],
+            github: ['github.com', 'githubusercontent.com'],
+            youtube: ['youtube.com', 'youtu.be'],
+            netflix: ['netflix.com', 'nflxvideo.net'],
+            disney: ['disneyplus.com'],
+            spotify: ['spotify.com'],
+            tiktok: ['tiktok.com'],
+            bilibili: ['bilibili.com', 'b23.tv'],
+            telegram: ['telegram.org', 't.me'],
+            twitter: ['twitter.com', 'x.com'],
+            discord: ['discord.com', 'discord.gg'],
+            google: ['google.com', 'gmail.com'],
+            apple: ['apple.com', 'icloud.com'],
+            microsoft: ['microsoft.com', 'bing.com'],
+            steam: ['steampowered.com', 'steamcommunity.com'],
+            cn: ['.cn', 'baidu.com', 'qq.com', 'taobao.com'],
+            private: ['localhost', '.local', '.lan']
         };
 
         const uaInput = document.getElementById('ua');
@@ -1355,7 +2079,7 @@ async function renderUI(request, env, ctx) {
         const externalControllerInput = document.getElementById('externalController');
         const externalUiInput = document.getElementById('externalUi');
 
-        if (!uaInput.value && navigator.userAgent) {
+        if (uaInput && !uaInput.value && navigator.userAgent) {
             uaInput.placeholder = navigator.userAgent;
         }
 
@@ -1378,7 +2102,48 @@ async function renderUI(request, env, ctx) {
             return n.toFixed(n >= 100 ? 0 : 1) + ' ' + units[i];
         }
 
-        // ---------------- 目标客户端 ----------------
+        function b64DecodeUtf8Client(str) {
+            let s = String(str || '').replace(/\\s+/g, '').replace(/-/g, '+').replace(/_/g, '/');
+            while (s.length % 4) s += '=';
+            const bin = atob(s);
+            const bytes = new Uint8Array(bin.length);
+            for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+            return new TextDecoder('utf-8', { fatal: false }).decode(bytes);
+        }
+
+        function b64EncodeUtf8Client(str) {
+            const bytes = new TextEncoder().encode(str || '');
+            let bin = '';
+            for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+            return btoa(bin);
+        }
+
+        // 统一构造管理接口 URL（使用当前路径 + ?token=&action=，避免子路径或特殊字符导致 404/nginx HTML 页）
+        function buildApiUrl(actionName) {
+            const u = new URL(window.location.href);
+            u.search = '';
+            u.hash = '';
+            u.searchParams.set('token', APP_CFG.token);
+            u.searchParams.set('action', actionName);
+            return u.toString();
+        }
+
+        // 安全解析 JSON 响应（当上游返回 HTML 错误页时给出清晰诊断而非 Unexpected token '<'）
+        async function safeFetchJson(url, options) {
+            const res = await fetch(url, options);
+            const rawText = await res.text();
+            try {
+                const parsed = JSON.parse(rawText);
+                return { httpStatus: res.status, ok: res.ok, data: parsed };
+            } catch (e) {
+                const preview = rawText.replace(/<[^>]+>/g, ' ').replace(/\\s+/g, ' ').trim().slice(0, 140);
+                throw new Error('接口返回了非 JSON 内容 (HTTP ' + res.status + ')：' + (preview || '空响应'));
+            }
+        }
+
+        // ============================================================
+        // 1. 目标客户端 & 基础规则
+        // ============================================================
         function setTarget(target) {
             document.getElementById('targetInput').value = target;
             document.querySelectorAll('.target-btn').forEach(function(btn) {
@@ -1396,26 +2161,50 @@ async function renderUI(request, env, ctx) {
             updateLink();
         }
 
-        // ---------------- 基础规则切换 ----------------
-        function toggleBaseRuleMode(mode) {
+        function syncBaseCheckboxesFromOrder() {
+            const set = new Set(baseRulesOrder);
+            document.querySelectorAll('.rule-check').forEach(function(el) {
+                el.checked = set.has(el.value);
+            });
+        }
+
+        function toggleBaseRuleMode(mode, skipUpdate) {
             baseRuleMode = mode;
-            const presetArea = document.getElementById('preset-area');
-            const multiArea = document.getElementById('multi-area');
-            const tabPreset = document.getElementById('tab-preset');
-            const tabMulti = document.getElementById('tab-multi');
-
             const isPreset = mode === 'preset';
-            presetArea.classList.toggle('hidden', !isPreset);
-            multiArea.classList.toggle('hidden', isPreset);
-            if (!isPreset) togglePresetDropdown(true);
+            document.getElementById('preset-area').classList.toggle('hidden', !isPreset);
+            document.getElementById('multi-area').classList.toggle('hidden', isPreset);
+            if (!isPreset) {
+                togglePresetDropdown(true);
+                syncBaseCheckboxesFromOrder();
+            } else {
+                const preset = document.getElementById('selectedRules').value || 'minimal';
+                baseRulesOrder = (PRESET_RULES_MAP[preset] || PRESET_RULES_MAP.minimal).slice();
+            }
 
-            tabPreset.className = isPreset
+            document.getElementById('tab-preset').className = isPreset
                 ? 'px-3.5 py-1 rounded-lg text-xs font-medium bg-white shadow-sm text-indigo-600 transition-all'
                 : 'px-3.5 py-1 rounded-lg text-xs font-medium text-slate-500 hover:text-slate-700 transition-all';
-            tabMulti.className = !isPreset
+            document.getElementById('tab-multi').className = !isPreset
                 ? 'px-3.5 py-1 rounded-lg text-xs font-medium bg-white shadow-sm text-indigo-600 transition-all'
                 : 'px-3.5 py-1 rounded-lg text-xs font-medium text-slate-500 hover:text-slate-700 transition-all';
 
+            if (!skipUpdate) updateLink();
+        }
+
+        function onBaseRuleCheckboxChange(el) {
+            const val = el.value;
+            if (el.checked) {
+                if (baseRulesOrder.indexOf(val) === -1) {
+                    const nonCnIdx = baseRulesOrder.indexOf('Non-China');
+                    if (nonCnIdx !== -1 && val !== 'Non-China') {
+                        baseRulesOrder.splice(nonCnIdx, 0, val);
+                    } else {
+                        baseRulesOrder.push(val);
+                    }
+                }
+            } else {
+                baseRulesOrder = baseRulesOrder.filter(function(r) { return r !== val; });
+            }
             updateLink();
         }
 
@@ -1438,7 +2227,16 @@ async function renderUI(request, env, ctx) {
             document.getElementById('selectedRules').value = value;
             document.getElementById('presetLabel').innerText = label;
             if (hint) document.getElementById('presetHint').innerText = hint;
+            baseRulesOrder = (PRESET_RULES_MAP[value] || PRESET_RULES_MAP.minimal).slice();
             togglePresetDropdown(true);
+            updateLink();
+        }
+
+        function onPinToggle(checked) {
+            const leftPin = document.getElementById('pinCheck');
+            const rightPin = document.getElementById('chainPinCheck');
+            if (leftPin) leftPin.checked = checked;
+            if (rightPin) rightPin.checked = checked;
             updateLink();
         }
 
@@ -1447,7 +2245,6 @@ async function renderUI(request, env, ctx) {
             if (dd && !dd.contains(e.target)) togglePresetDropdown(true);
         });
 
-        // ---------------- 节点过滤与重命名 ----------------
         function applyQuickFilter(type, val) {
             if (type === 'clear') {
                 document.getElementById('includeInput').value = '';
@@ -1456,8 +2253,6 @@ async function renderUI(request, env, ctx) {
                 document.getElementById('includeInput').value = val;
             } else if (type === 'exclude_junk') {
                 document.getElementById('excludeInput').value = '测试|维护|倍率|实验|0\\\\.1|5x|10x';
-            } else if (type === 'exclude') {
-                document.getElementById('excludeInput').value = val;
             }
             updateLink();
         }
@@ -1468,7 +2263,9 @@ async function renderUI(request, env, ctx) {
             updateLink();
         }
 
-        // ---------------- 自定义规则可视化构建器 ----------------
+        // ============================================================
+        // 2. 自定义规则可视化构建器 + 内置规则字典选择器
+        // ============================================================
         function loadCustomRulesFromStorage() {
             try {
                 const saved = localStorage.getItem(CUSTOM_STORAGE_KEY);
@@ -1481,13 +2278,13 @@ async function renderUI(request, env, ctx) {
         }
 
         function saveCustomRulesToStorage() {
-            try {
-                localStorage.setItem(CUSTOM_STORAGE_KEY, JSON.stringify(customRulesState));
-            } catch (e) {}
+            try { localStorage.setItem(CUSTOM_STORAGE_KEY, JSON.stringify(customRulesState)); } catch (e) {}
         }
 
-        function getActiveCustomRulesPayload() {
-            return customRulesState.filter(function(r) { return r._enabled !== false; }).map(function(r) {
+        function getActiveCustomRulesEntries() {
+            const entries = [];
+            customRulesState.forEach(function(r, origIdx) {
+                if (r._enabled === false) return;
                 const out = {};
                 Object.keys(r).forEach(function(k) {
                     if (k.startsWith('_')) return;
@@ -1495,10 +2292,15 @@ async function renderUI(request, env, ctx) {
                     if (val) out[k] = val;
                 });
                 if (!out.name) out.name = '未命名规则';
-                return out;
-            }).filter(function(obj) {
-                return Object.keys(obj).some(function(k) { return k !== 'name' && obj[k]; });
+                if (Object.keys(out).some(function(k) { return k !== 'name' && out[k]; })) {
+                    entries.push({ origIdx: origIdx, rule: out });
+                }
             });
+            return entries;
+        }
+
+        function getActiveCustomRulesPayload() {
+            return getActiveCustomRulesEntries().map(function(e) { return e.rule; });
         }
 
         function switchCustomView(view) {
@@ -1515,11 +2317,13 @@ async function renderUI(request, env, ctx) {
 
         function addEmptyRule() {
             customRulesState.forEach(function(r) { r._open = false; });
+            const newIdx = customRulesState.length;
             customRulesState.push({
                 _enabled: true, _open: true,
-                name: '新规则 ' + (customRulesState.length + 1),
+                name: '新规则 ' + (newIdx + 1),
                 site: '', domain_suffix: '', domain_keyword: '', ip_cidr: '', ip: '', protocol: ''
             });
+            openPickerKey = newIdx + ':site';
             syncStateToJsonAndRender();
         }
 
@@ -1528,12 +2332,22 @@ async function renderUI(request, env, ctx) {
             if (!tpl) return;
             customRulesState.forEach(function(r) { r._open = false; });
             customRulesState.push(Object.assign({ _enabled: true, _open: true }, tpl));
+            openPickerKey = '';
             syncStateToJsonAndRender();
         }
 
         function toggleRuleOpen(idx) {
             customRulesState[idx]._open = !customRulesState[idx]._open;
+            if (!customRulesState[idx]._open && openPickerKey.startsWith(idx + ':')) openPickerKey = '';
             renderCustomRuleCards();
+        }
+
+        function focusEditCustomRule(origIdx) {
+            switchCustomView('visual');
+            customRulesState.forEach(function(r, i) { r._open = (i === origIdx); });
+            renderCustomRuleCards();
+            const sec = document.getElementById('customRulesSection');
+            if (sec && sec.scrollIntoView) sec.scrollIntoView({ behavior: 'smooth', block: 'center' });
         }
 
         function toggleRuleEnabled(idx, checked) {
@@ -1547,11 +2361,13 @@ async function renderUI(request, env, ctx) {
             const tmp = customRulesState[idx];
             customRulesState[idx] = customRulesState[t];
             customRulesState[t] = tmp;
+            openPickerKey = '';
             syncStateToJsonAndRender();
         }
 
         function removeRule(idx) {
             customRulesState.splice(idx, 1);
+            openPickerKey = '';
             syncStateToJsonAndRender();
         }
 
@@ -1570,8 +2386,67 @@ async function renderUI(request, env, ctx) {
             updateLink();
         }
 
+        function toggleRulePicker(idx, field) {
+            const key = idx + ':' + field;
+            openPickerKey = (openPickerKey === key) ? '' : key;
+            renderCustomRuleCards();
+        }
+
+        function toggleCatalogToken(idx, field, token) {
+            const current = normalizeRuleListStr(customRulesState[idx][field] || '');
+            const list = current ? current.split(',') : [];
+            const pos = list.indexOf(token);
+            if (pos >= 0) list.splice(pos, 1);
+            else list.push(token);
+            customRulesState[idx][field] = list.join(',');
+            syncStateToJsonAndRender();
+        }
+
+        function filterPickerChips(inputEl) {
+            const q = (inputEl.value || '').trim().toLowerCase();
+            const wrap = inputEl.closest('.picker-panel');
+            if (!wrap) return;
+            wrap.querySelectorAll('.picker-chip').forEach(function(btn) {
+                const hay = (btn.getAttribute('data-search') || '').toLowerCase();
+                btn.classList.toggle('hidden', Boolean(q) && !hay.includes(q));
+            });
+        }
+
+        function buildPickerPanelHtml(idx, field) {
+            const groups = RULE_CATALOG[field];
+            if (!groups) return '';
+            const selectedSet = new Set(normalizeRuleListStr(customRulesState[idx][field] || '').split(',').filter(Boolean));
+            const titleMap = { site: 'Geosite 可选规则集（点击即勾选/取消）', ip: 'GeoIP 可选地区/服务（点击即勾选/取消）', protocol: '可选流量协议（点击即勾选/取消）' };
+
+            const groupsHtml = groups.map(function(g) {
+                const chips = g.items.map(function(item) {
+                    const active = selectedSet.has(item.v);
+                    return '<button type="button" data-search="' + escHtml(item.v + ' ' + item.l) + '" onclick="toggleCatalogToken(' + idx + ',\\'' + field + '\\',\\'' + item.v + '\\')" ' +
+                        'class="picker-chip text-[11px] px-2 py-1 rounded-lg border transition flex items-center gap-1 ' +
+                        (active ? 'bg-indigo-600 text-white border-indigo-600 font-medium shadow-sm' : 'bg-white text-slate-600 border-slate-200 hover:border-indigo-300 hover:text-indigo-600') + '">' +
+                        '<span>' + escHtml(item.v) + '</span>' +
+                        '<span class="' + (active ? 'text-indigo-100' : 'text-slate-400') + ' text-[10px]">' + escHtml(item.l) + '</span>' +
+                    '</button>';
+                }).join('');
+                return '<div class="space-y-1">' +
+                    '<p class="text-[10px] font-semibold text-slate-400 uppercase">' + escHtml(g.cat) + '</p>' +
+                    '<div class="flex flex-wrap gap-1.5">' + chips + '</div>' +
+                '</div>';
+            }).join('');
+
+            return '<div class="picker-panel mt-2 p-3 rounded-xl bg-white border border-indigo-200 shadow-sm space-y-2.5">' +
+                '<div class="flex items-center justify-between gap-2">' +
+                    '<span class="text-[11px] font-semibold text-indigo-700"><i class="fa-solid fa-book-open mr-1"></i>' + titleMap[field] + '</span>' +
+                    '<button type="button" onclick="toggleRulePicker(' + idx + ',\\'' + field + '\\')" class="text-[11px] text-slate-400 hover:text-slate-600">收起</button>' +
+                '</div>' +
+                '<input type="text" class="form-input !py-1 !px-2.5 text-xs bg-slate-50" placeholder="搜索规则名或中文说明（如 openai、netflix、广告）..." oninput="filterPickerChips(this)">' +
+                '<div class="space-y-2.5 max-h-48 overflow-y-auto pr-1">' + groupsHtml + '</div>' +
+            '</div>';
+        }
+
         function clearCustomRules() {
             customRulesState = [];
+            openPickerKey = '';
             syncStateToJsonAndRender();
         }
 
@@ -1645,26 +2520,41 @@ async function renderUI(request, env, ctx) {
                 if (rule.ip_cidr || rule.ip) badges.push('<span class="px-1.5 py-0.5 rounded bg-amber-50 text-amber-700">IP</span>');
                 if (rule.protocol) badges.push('<span class="px-1.5 py-0.5 rounded bg-purple-50 text-purple-600">Proto</span>');
 
+                const pickerField = openPickerKey.startsWith(idx + ':') ? openPickerKey.split(':')[1] : '';
+                const pickerHtml = pickerField ? buildPickerPanelHtml(idx, pickerField) : '';
+
                 const detailHtml = rule._open ? (
-                    '<div class="p-3 pt-2 border-t border-slate-100 bg-slate-50/70 space-y-2.5">' +
+                    '<div class="p-3 pt-2.5 border-t border-slate-100 bg-slate-50/70 space-y-2.5">' +
                         '<div class="grid grid-cols-1 sm:grid-cols-2 gap-2.5">' +
                             '<div><label class="block text-[11px] font-medium text-slate-500 mb-1">规则名称 (name)</label>' +
                                 '<input type="text" data-idx="' + idx + '" data-field="name" class="form-input !py-1.5 !px-2.5 text-xs bg-white" value="' + escHtml(rule.name) + '" oninput="onRuleFieldInput(this)" placeholder="例如：AI 专属"></div>' +
-                            '<div><label class="block text-[11px] font-medium text-slate-500 mb-1">Geosite 集合 (site)</label>' +
-                                '<input type="text" data-idx="' + idx + '" data-field="site" class="form-input !py-1.5 !px-2.5 text-xs font-mono bg-white" value="' + escHtml(rule.site) + '" oninput="onRuleFieldInput(this)" placeholder="openai,anthropic"></div>' +
+                            '<div>' +
+                                '<div class="flex items-center justify-between mb-1">' +
+                                    '<label class="text-[11px] font-medium text-slate-500">Geosite 集合 (site)</label>' +
+                                    '<button type="button" onclick="toggleRulePicker(' + idx + ',\\'site\\')" class="text-[11px] text-indigo-600 hover:underline font-medium"><i class="fa-solid fa-list-ul mr-0.5"></i>规则字典</button>' +
+                                '</div>' +
+                                '<input type="text" data-idx="' + idx + '" data-field="site" class="form-input !py-1.5 !px-2.5 text-xs font-mono bg-white" value="' + escHtml(rule.site) + '" oninput="onRuleFieldInput(this)" placeholder="点击右上「规则字典」快速勾选"></div>' +
                             '<div><label class="block text-[11px] font-medium text-slate-500 mb-1">域名后缀 (domain_suffix)</label>' +
                                 '<input type="text" data-idx="' + idx + '" data-field="domain_suffix" class="form-input !py-1.5 !px-2.5 text-xs font-mono bg-white" value="' + escHtml(rule.domain_suffix) + '" oninput="onRuleFieldInput(this)" placeholder="claude.ai,chatgpt.com"></div>' +
                             '<div><label class="block text-[11px] font-medium text-slate-500 mb-1">域名关键词 (domain_keyword)</label>' +
                                 '<input type="text" data-idx="' + idx + '" data-field="domain_keyword" class="form-input !py-1.5 !px-2.5 text-xs font-mono bg-white" value="' + escHtml(rule.domain_keyword) + '" oninput="onRuleFieldInput(this)" placeholder="openai,emby"></div>' +
-                            '<div><label class="block text-[11px] font-medium text-slate-500 mb-1">IP 段 (ip_cidr)</label>' +
+                            '<div><label class="block text-[11px] font-medium text-slate-500 mb-1">IP 网段 (ip_cidr)</label>' +
                                 '<input type="text" data-idx="' + idx + '" data-field="ip_cidr" class="form-input !py-1.5 !px-2.5 text-xs font-mono bg-white" value="' + escHtml(rule.ip_cidr) + '" oninput="onRuleFieldInput(this)" placeholder="192.168.0.0/16,10.0.0.0/8"></div>' +
-                            '<div><label class="block text-[11px] font-medium text-slate-500 mb-1">GeoIP / 协议 (ip / protocol)</label>' +
+                            '<div>' +
+                                '<div class="flex items-center justify-between mb-1">' +
+                                    '<label class="text-[11px] font-medium text-slate-500">GeoIP / 协议</label>' +
+                                    '<div class="flex gap-2">' +
+                                        '<button type="button" onclick="toggleRulePicker(' + idx + ',\\'ip\\')" class="text-[11px] text-amber-600 hover:underline font-medium">GeoIP字典</button>' +
+                                        '<button type="button" onclick="toggleRulePicker(' + idx + ',\\'protocol\\')" class="text-[11px] text-purple-600 hover:underline font-medium">协议字典</button>' +
+                                    '</div>' +
+                                '</div>' +
                                 '<div class="grid grid-cols-2 gap-1.5">' +
-                                    '<input type="text" data-idx="' + idx + '" data-field="ip" class="form-input !py-1.5 !px-2 text-xs font-mono bg-white" value="' + escHtml(rule.ip) + '" oninput="onRuleFieldInput(this)" placeholder="cn">' +
+                                    '<input type="text" data-idx="' + idx + '" data-field="ip" class="form-input !py-1.5 !px-2 text-xs font-mono bg-white" value="' + escHtml(rule.ip) + '" oninput="onRuleFieldInput(this)" placeholder="cn,telegram">' +
                                     '<input type="text" data-idx="' + idx + '" data-field="protocol" class="form-input !py-1.5 !px-2 text-xs font-mono bg-white" value="' + escHtml(rule.protocol) + '" oninput="onRuleFieldInput(this)" placeholder="quic">' +
                                 '</div></div>' +
                         '</div>' +
-                        '<p class="text-[11px] text-slate-400">多项可用中英文逗号或换行分隔，留空字段会自动忽略。</p>' +
+                        pickerHtml +
+                        '<p class="text-[11px] text-slate-400">多项可用中英文逗号分隔；点击「规则字典」可直接浏览并一键勾选常见 Geosite / GeoIP / 协议。</p>' +
                     '</div>'
                 ) : '';
 
@@ -1674,11 +2564,11 @@ async function renderUI(request, env, ctx) {
                             '<div class="flex items-center gap-2 min-w-0 flex-1 cursor-pointer" onclick="toggleRuleOpen(' + idx + ')">' +
                                 '<i class="fa-solid ' + (rule._open ? 'fa-chevron-down text-indigo-500' : 'fa-chevron-right text-slate-400') + ' text-[11px] w-3"></i>' +
                                 '<span class="text-xs font-semibold text-slate-700 truncate">' + escHtml(rule.name || '未命名规则') + '</span>' +
-                                '<div class="hidden sm:flex items-center gap-1 text-[10px] font-medium">' + (badges.join('') || '<span class="text-slate-400">待配置条件</span>') + '</div>' +
+                                '<div class="hidden sm:flex items-center gap-1 text-[10px] font-medium">' + (badges.join('') || '<span class="text-slate-400">点击展开选择规则</span>') + '</div>' +
                             '</div>' +
                             '<div class="flex items-center gap-1 shrink-0">' +
-                                '<button type="button" onclick="moveRule(' + idx + ',-1)" title="上移" class="p-1 text-slate-400 hover:text-indigo-600 text-xs"><i class="fa-solid fa-arrow-up"></i></button>' +
-                                '<button type="button" onclick="moveRule(' + idx + ',1)" title="下移" class="p-1 text-slate-400 hover:text-indigo-600 text-xs"><i class="fa-solid fa-arrow-down"></i></button>' +
+                                '<button type="button" onclick="moveRule(' + idx + ',-1)" title="上移提高优先级" class="p-1 text-slate-400 hover:text-indigo-600 text-xs"><i class="fa-solid fa-arrow-up"></i></button>' +
+                                '<button type="button" onclick="moveRule(' + idx + ',1)" title="下移降低优先级" class="p-1 text-slate-400 hover:text-indigo-600 text-xs"><i class="fa-solid fa-arrow-down"></i></button>' +
                                 '<input type="checkbox" ' + (enabled ? 'checked' : '') + ' onchange="toggleRuleEnabled(' + idx + ',this.checked)" title="启用/禁用" class="accent-indigo-600 cursor-pointer mx-1">' +
                                 '<button type="button" onclick="removeRule(' + idx + ')" title="删除" class="p-1 text-slate-400 hover:text-rose-500 text-xs"><i class="fa-regular fa-trash-can"></i></button>' +
                             '</div>' +
@@ -1689,7 +2579,876 @@ async function renderUI(request, env, ctx) {
             }).join('');
         }
 
-        // ---------------- 链接生成与二维码 ----------------
+        // ============================================================
+        // 3. 最终分流规则链路可视化 + 直接排序 + 直接增删规则
+        // ============================================================
+        function getResolvedBaseRules() {
+            if (baseRuleMode === 'multi') {
+                return baseRulesOrder.length > 0 ? baseRulesOrder.slice() : PRESET_RULES_MAP.minimal.slice();
+            }
+            const preset = document.getElementById('selectedRules').value || 'minimal';
+            return (PRESET_RULES_MAP[preset] || PRESET_RULES_MAP.minimal).slice();
+        }
+
+        function ensureMultiBaseModeFromCurrent() {
+            if (baseRuleMode !== 'multi') {
+                baseRulesOrder = getResolvedBaseRules();
+                toggleBaseRuleMode('multi', true);
+            }
+        }
+
+        function toggleChainAddPanel(mode) {
+            chainAddMode = (chainAddMode === mode) ? 'none' : mode;
+            document.getElementById('chainAddBasePanel').classList.toggle('hidden', chainAddMode !== 'base');
+            document.getElementById('chainAddCustomPanel').classList.toggle('hidden', chainAddMode !== 'custom');
+            if (chainAddMode === 'base') renderAvailableBaseChips();
+        }
+
+        function renderAvailableBaseChips() {
+            const container = document.getElementById('chainAvailableBaseChips');
+            if (!container) return;
+            const activeSet = new Set(getResolvedBaseRules());
+            const remaining = ALL_BASE_RULES.filter(function(r) { return !activeSet.has(r); });
+            if (remaining.length === 0) {
+                container.innerHTML = '<span class="text-[11px] text-slate-400">全部 18 项内置基础规则均已加入链路</span>';
+                return;
+            }
+            container.innerHTML = remaining.map(function(name) {
+                return '<button type="button" onclick="addBaseRuleFromChain(\\'' + escHtml(name) + '\\')" class="text-[11px] px-2 py-1 rounded-lg bg-white hover:bg-indigo-600 hover:text-white text-slate-700 border border-indigo-200 transition font-medium">' +
+                    '+ ' + escHtml(name) +
+                '</button>';
+            }).join('');
+        }
+
+        function addBaseRuleFromChain(ruleName) {
+            ensureMultiBaseModeFromCurrent();
+            if (baseRulesOrder.indexOf(ruleName) === -1) {
+                const nonCnIdx = baseRulesOrder.indexOf('Non-China');
+                if (nonCnIdx !== -1 && ruleName !== 'Non-China') {
+                    baseRulesOrder.splice(nonCnIdx, 0, ruleName);
+                } else {
+                    baseRulesOrder.push(ruleName);
+                }
+            }
+            syncBaseCheckboxesFromOrder();
+            updateLink();
+            renderAvailableBaseChips();
+        }
+
+        function appendChainQuickSite(val) {
+            const el = document.getElementById('chainNewSite');
+            const cur = normalizeRuleListStr(el.value);
+            const merged = normalizeRuleListStr(cur ? (cur + ',' + val) : val);
+            const deduped = Array.from(new Set(merged.split(',').filter(Boolean))).join(',');
+            el.value = deduped;
+            const nameEl = document.getElementById('chainNewName');
+            if (!nameEl.value.trim()) {
+                if (val.includes('openai')) nameEl.value = 'AI 专属';
+                else if (val.includes('netflix')) nameEl.value = '流媒体解锁';
+                else if (val.includes('telegram')) nameEl.value = 'Telegram 专属';
+                else if (val.includes('steam')) nameEl.value = '游戏加速';
+                else if (val.includes('ads')) nameEl.value = '广告拦截';
+            }
+        }
+
+        function confirmAddCustomFromChain() {
+            const name = (document.getElementById('chainNewName').value || '').trim();
+            const site = normalizeRuleListStr(document.getElementById('chainNewSite').value);
+            const suffix = normalizeRuleListStr(document.getElementById('chainNewSuffix').value);
+            const extra = normalizeRuleListStr(document.getElementById('chainNewCidr').value);
+
+            let ipCidr = '';
+            let keyword = '';
+            if (extra) {
+                const parts = extra.split(',');
+                const cidrs = [];
+                const kws = [];
+                parts.forEach(function(p) {
+                    if (/^\\d+\\.\\d+\\.\\d+\\.\\d+(\\/\\d+)?$/.test(p)) cidrs.push(p);
+                    else kws.push(p);
+                });
+                ipCidr = cidrs.join(',');
+                keyword = kws.join(',');
+            }
+
+            if (!site && !suffix && !ipCidr && !keyword) {
+                alert('请至少填写一项匹配条件（Geosite / 域名后缀 / 关键词 / IP 段）');
+                return;
+            }
+
+            customRulesState.push({
+                _enabled: true,
+                _open: false,
+                name: name || ('自定义规则 ' + (customRulesState.length + 1)),
+                site: site,
+                domain_suffix: suffix,
+                domain_keyword: keyword,
+                ip_cidr: ipCidr,
+                ip: '',
+                protocol: ''
+            });
+            document.getElementById('chainNewName').value = '';
+            document.getElementById('chainNewSite').value = '';
+            document.getElementById('chainNewSuffix').value = '';
+            document.getElementById('chainNewCidr').value = '';
+            toggleChainAddPanel('none');
+            syncStateToJsonAndRender();
+        }
+
+        function moveChainStep(kind, refIdx, dir) {
+            const isPin = document.getElementById('pinCheck').checked;
+            if (kind === 'base') {
+                ensureMultiBaseModeFromCurrent();
+                const target = refIdx + dir;
+                if (target >= 0 && target < baseRulesOrder.length) {
+                    const tmp = baseRulesOrder[refIdx];
+                    baseRulesOrder[refIdx] = baseRulesOrder[target];
+                    baseRulesOrder[target] = tmp;
+                    syncBaseCheckboxesFromOrder();
+                    updateLink();
+                } else if (dir === -1 && refIdx === 0 && isPin && getActiveCustomRulesEntries().length > 0) {
+                    onPinToggle(false);
+                } else if (dir === 1 && refIdx === baseRulesOrder.length - 1 && !isPin && getActiveCustomRulesEntries().length > 0) {
+                    onPinToggle(true);
+                }
+            } else if (kind === 'custom') {
+                const activeEntries = getActiveCustomRulesEntries();
+                const posInActive = activeEntries.findIndex(function(e) { return e.origIdx === refIdx; });
+                if (posInActive === -1) return;
+                const nextActivePos = posInActive + dir;
+                if (nextActivePos >= 0 && nextActivePos < activeEntries.length) {
+                    const idxA = activeEntries[posInActive].origIdx;
+                    const idxB = activeEntries[nextActivePos].origIdx;
+                    const tmp = customRulesState[idxA];
+                    customRulesState[idxA] = customRulesState[idxB];
+                    customRulesState[idxB] = tmp;
+                    syncStateToJsonAndRender();
+                } else if (dir === -1 && posInActive === 0 && !isPin) {
+                    onPinToggle(true);
+                } else if (dir === 1 && posInActive === activeEntries.length - 1 && isPin) {
+                    onPinToggle(false);
+                }
+            }
+        }
+
+        function removeChainStep(kind, refIdx) {
+            if (kind === 'base') {
+                ensureMultiBaseModeFromCurrent();
+                if (baseRulesOrder.length <= 1) {
+                    alert('至少需保留 1 条基础分流规则');
+                    return;
+                }
+                baseRulesOrder.splice(refIdx, 1);
+                syncBaseCheckboxesFromOrder();
+                updateLink();
+                if (chainAddMode === 'base') renderAvailableBaseChips();
+            } else if (kind === 'custom') {
+                customRulesState.splice(refIdx, 1);
+                openPickerKey = '';
+                syncStateToJsonAndRender();
+            }
+        }
+
+        function buildRoutingChainSteps() {
+            const baseNames = getResolvedBaseRules();
+            const customEntries = getActiveCustomRulesEntries();
+            const isPin = document.getElementById('pinCheck').checked;
+
+            const baseSteps = baseNames.map(function(name, idx) {
+                const meta = BASE_RULE_META[name] || { action: '独立分流组', actionType: 'group', desc: name, sample: [] };
+                return {
+                    kind: 'base',
+                    refIdx: idx,
+                    source: baseRuleMode === 'multi' ? '基础多选' : '基础预设',
+                    isCustom: false,
+                    name: name,
+                    condition: meta.desc,
+                    action: meta.action,
+                    actionType: meta.actionType,
+                    rawRule: null,
+                    sample: meta.sample || []
+                };
+            });
+
+            const customSteps = customEntries.map(function(entry) {
+                const r = entry.rule;
+                const condParts = [];
+                if (r.site) condParts.push('site: ' + r.site);
+                if (r.domain_suffix) condParts.push('suffix: ' + r.domain_suffix);
+                if (r.domain_keyword) condParts.push('keyword: ' + r.domain_keyword);
+                if (r.ip_cidr) condParts.push('cidr: ' + r.ip_cidr);
+                if (r.ip) condParts.push('geoip: ' + r.ip);
+                if (r.protocol) condParts.push('proto: ' + r.protocol);
+                const lowerName = (r.name || '').toLowerCase();
+                const isReject = /广告|拦截|屏蔽|ad|reject|block/i.test(lowerName) || (r.site || '').includes('category-ads');
+                const isDirect = /直连|内网|私有|direct|lan|local/i.test(lowerName) || (r.ip_cidr || '').includes('192.168.');
+                return {
+                    kind: 'custom',
+                    refIdx: entry.origIdx,
+                    source: isPin ? '自定义 · 置顶' : '自定义 · 叠加',
+                    isCustom: true,
+                    name: r.name,
+                    condition: condParts.join(' · '),
+                    action: isReject ? '独立组 (建议 REJECT)' : (isDirect ? '独立组 (建议 DIRECT)' : '独立自定义策略组'),
+                    actionType: isReject ? 'reject' : (isDirect ? 'direct' : 'custom'),
+                    rawRule: r,
+                    sample: []
+                };
+            });
+
+            const ordered = isPin ? customSteps.concat(baseSteps) : baseSteps.concat(customSteps);
+            ordered.push({
+                kind: 'final',
+                refIdx: -1,
+                source: '兜底规则',
+                isCustom: false,
+                isFinal: true,
+                name: 'FINAL / MATCH (漏网之鱼)',
+                condition: '未命中上述任意规则的剩余全部流量',
+                action: 'PROXY 节点选择',
+                actionType: 'proxy',
+                rawRule: null,
+                sample: []
+            });
+
+            return ordered;
+        }
+
+        function matchStepWithQuery(step, query) {
+            if (!query) return false;
+            const q = query.trim().toLowerCase().replace(/^https?:\\/\\//, '').split('/')[0].split(':')[0];
+            if (!q) return false;
+            if (step.isFinal) return true;
+
+            if (step.isCustom && step.rawRule) {
+                const r = step.rawRule;
+                if (r.domain_suffix) {
+                    const suffixes = r.domain_suffix.split(',').map(function(s) { return s.trim().toLowerCase().replace(/^\\./, ''); }).filter(Boolean);
+                    if (suffixes.some(function(suf) { return q === suf || q.endsWith('.' + suf); })) return true;
+                }
+                if (r.domain_keyword) {
+                    const kws = r.domain_keyword.split(',').map(function(s) { return s.trim().toLowerCase(); }).filter(Boolean);
+                    if (kws.some(function(kw) { return q.includes(kw); })) return true;
+                }
+                if (r.site) {
+                    const sites = r.site.split(',').map(function(s) { return s.trim().toLowerCase(); }).filter(Boolean);
+                    for (let i = 0; i < sites.length; i++) {
+                        const samples = SITE_SAMPLE_DOMAINS[sites[i]] || [];
+                        if (samples.some(function(s) { return s.startsWith('.') ? q.endsWith(s) : (q === s || q.endsWith('.' + s)); })) return true;
+                        if (q.includes(sites[i])) return true;
+                    }
+                }
+                if (r.ip_cidr && /^\\d+\\.\\d+\\.\\d+\\.\\d+$/.test(q)) {
+                    const cidrs = r.ip_cidr.split(',').map(function(s) { return s.trim(); }).filter(Boolean);
+                    if (cidrs.some(function(c) { return ipv4InCidr(q, c); })) return true;
+                }
+                return false;
+            }
+
+            return (step.sample || []).some(function(s) {
+                const ls = s.toLowerCase();
+                if (ls.startsWith('.')) return q.endsWith(ls);
+                if (ls.endsWith('.')) return q.startsWith(ls);
+                return q === ls || q.endsWith('.' + ls) || q.includes(ls);
+            });
+        }
+
+        function ipv4InCidr(ip, cidr) {
+            const parts = cidr.split('/');
+            if (parts.length !== 2) return ip === cidr;
+            const maskBits = Number(parts[1]);
+            if (isNaN(maskBits) || maskBits < 0 || maskBits > 32) return false;
+            const toInt = function(s) {
+                const o = s.split('.').map(Number);
+                if (o.length !== 4 || o.some(function(n) { return isNaN(n) || n < 0 || n > 255; })) return null;
+                return ((o[0] << 24) >>> 0) + (o[1] << 16) + (o[2] << 8) + o[3];
+            };
+            const ipInt = toInt(ip);
+            const netInt = toInt(parts[0]);
+            if (ipInt === null || netInt === null) return false;
+            const mask = maskBits === 0 ? 0 : ((0xffffffff << (32 - maskBits)) >>> 0);
+            return (ipInt & mask) === (netInt & mask);
+        }
+
+        function renderRoutingChain() {
+            const steps = buildRoutingChainSteps();
+            const simQuery = (document.getElementById('routeSimInput').value || '').trim();
+            const isPin = document.getElementById('pinCheck').checked;
+            const customCount = getActiveCustomRulesPayload().length;
+
+            const rightPin = document.getElementById('chainPinCheck');
+            if (rightPin) rightPin.checked = isPin;
+            document.getElementById('chainTotalBadge').textContent = steps.length + ' 级链路';
+            if (chainAddMode === 'base') renderAvailableBaseChips();
+
+            const cleanOn = document.getElementById('cleanCheck').checked;
+            const incVal = document.getElementById('includeInput').value.trim();
+            const excVal = document.getElementById('excludeInput').value.trim();
+            const renVal = getActiveRenameValue();
+            const grpOn = document.getElementById('groupCheck').checked;
+
+            const pipeStages = [
+                '<span class="px-2 py-0.5 rounded-md bg-white border border-slate-200 text-slate-600">聚合节点</span>',
+                '<span class="px-2 py-0.5 rounded-md ' + (cleanOn ? 'bg-emerald-50 border border-emerald-200 text-emerald-700' : 'bg-slate-100 text-slate-400 line-through') + '">垃圾清洗</span>'
+            ];
+            if (incVal) pipeStages.push('<span class="px-2 py-0.5 rounded-md bg-indigo-50 border border-indigo-200 text-indigo-700">保留: ' + escHtml(incVal.slice(0, 14)) + (incVal.length > 14 ? '…' : '') + '</span>');
+            if (excVal) pipeStages.push('<span class="px-2 py-0.5 rounded-md bg-rose-50 border border-rose-200 text-rose-700">排除: ' + escHtml(excVal.slice(0, 14)) + (excVal.length > 14 ? '…' : '') + '</span>');
+            if (renVal) pipeStages.push('<span class="px-2 py-0.5 rounded-md bg-sky-50 border border-sky-200 text-sky-700">重命名: ' + escHtml(renVal) + '</span>');
+            if (grpOn) pipeStages.push('<span class="px-2 py-0.5 rounded-md bg-purple-50 border border-purple-200 text-purple-700">按国家分组</span>');
+            document.getElementById('nodePipelineBadges').innerHTML = pipeStages.join('<i class="fa-solid fa-arrow-right text-[9px] text-slate-300"></i>');
+
+            const noticeBox = document.getElementById('chainNoticeBox');
+            if (customCount > 0 && !isPin) {
+                noticeBox.className = 'text-[11px] rounded-xl px-3 py-2 border bg-amber-50 border-amber-200 text-amber-800';
+                noticeBox.innerHTML = '<i class="fa-solid fa-lightbulb mr-1"></i>自定义规则当前在基础规则<strong>之后</strong>；可勾选上方 <strong>自定义置顶</strong> 或点击自定义规则的 ↑ 箭头将其提至最前。';
+                noticeBox.classList.remove('hidden');
+            } else if (customCount > 0 && isPin) {
+                noticeBox.className = 'text-[11px] rounded-xl px-3 py-2 border bg-indigo-50 border-indigo-200 text-indigo-700';
+                noticeBox.innerHTML = '<i class="fa-solid fa-thumbtack mr-1"></i>已开启 <strong>自定义置顶</strong>：' + customCount + ' 条自定义规则将优先于基础规则执行匹配。';
+                noticeBox.classList.remove('hidden');
+            } else {
+                noticeBox.classList.add('hidden');
+            }
+
+            let hitIndex = -1;
+            if (simQuery) {
+                for (let i = 0; i < steps.length; i++) {
+                    if (matchStepWithQuery(steps[i], simQuery)) {
+                        hitIndex = i;
+                        break;
+                    }
+                }
+            }
+
+            const simResultEl = document.getElementById('routeSimResult');
+            if (simQuery && hitIndex >= 0) {
+                const hit = steps[hitIndex];
+                simResultEl.className = 'text-xs rounded-lg px-3 py-2 border bg-emerald-50 border-emerald-200 text-emerald-800';
+                simResultEl.innerHTML = '<i class="fa-solid fa-bullseye mr-1.5 text-emerald-600"></i><strong>' + escHtml(simQuery) + '</strong> 将在第 <strong>#' + (hitIndex + 1) + '</strong> 级命中 <strong>' + escHtml(hit.name) + '</strong> → ' + escHtml(hit.action);
+                simResultEl.classList.remove('hidden');
+            } else {
+                simResultEl.classList.add('hidden');
+            }
+
+            const actionBadgeClass = {
+                reject: 'bg-rose-50 text-rose-700 border-rose-200',
+                direct: 'bg-emerald-50 text-emerald-700 border-emerald-200',
+                custom: 'bg-purple-50 text-purple-700 border-purple-200',
+                group:  'bg-sky-50 text-sky-700 border-sky-200',
+                proxy:  'bg-indigo-50 text-indigo-700 border-indigo-200'
+            };
+
+            document.getElementById('routingChainList').innerHTML = steps.map(function(step, idx) {
+                const isHit = idx === hitIndex;
+                const dotClass = isHit
+                    ? 'bg-emerald-500 text-white ring-4 ring-emerald-100'
+                    : (step.isCustom ? 'bg-purple-600 text-white' : (step.isFinal ? 'bg-slate-700 text-white' : 'bg-indigo-100 text-indigo-700'));
+                const cardClass = isHit
+                    ? 'border-emerald-400 bg-emerald-50/60 shadow-sm'
+                    : (step.isCustom ? 'border-purple-200 bg-purple-50/30' : 'border-slate-200 bg-white');
+                const srcTagClass = step.isCustom
+                    ? 'bg-purple-100 text-purple-700'
+                    : (step.isFinal ? 'bg-slate-200 text-slate-700' : 'bg-slate-100 text-slate-500');
+
+                const controlsHtml = step.isFinal ? '' : (
+                    '<div class="flex items-center gap-0.5 shrink-0 ml-1">' +
+                        (step.isCustom ? '<button type="button" onclick="focusEditCustomRule(' + step.refIdx + ')" title="编辑规则详情" class="p-1 text-slate-400 hover:text-purple-600 text-[11px]"><i class="fa-regular fa-pen-to-square"></i></button>' : '') +
+                        '<button type="button" onclick="moveChainStep(\\'' + step.kind + '\\',' + step.refIdx + ',-1)" title="上移提高优先级" class="p-1 text-slate-400 hover:text-indigo-600 text-[11px]"><i class="fa-solid fa-arrow-up"></i></button>' +
+                        '<button type="button" onclick="moveChainStep(\\'' + step.kind + '\\',' + step.refIdx + ',1)" title="下移降低优先级" class="p-1 text-slate-400 hover:text-indigo-600 text-[11px]"><i class="fa-solid fa-arrow-down"></i></button>' +
+                        '<button type="button" onclick="removeChainStep(\\'' + step.kind + '\\',' + step.refIdx + ')" title="从链路移除" class="p-1 text-slate-400 hover:text-rose-500 text-[11px]"><i class="fa-solid fa-xmark"></i></button>' +
+                    '</div>'
+                );
+
+                return '<div class="chain-line flex items-start gap-2.5">' +
+                    '<div class="w-7 h-7 rounded-full flex items-center justify-center text-[11px] font-bold shrink-0 mt-1 z-10 ' + dotClass + '">' + (idx + 1) + '</div>' +
+                    '<div class="flex-1 min-w-0 rounded-xl border p-2.5 transition ' + cardClass + '">' +
+                        '<div class="flex items-center justify-between gap-1">' +
+                            '<div class="flex items-center gap-1.5 min-w-0">' +
+                                '<span class="text-xs font-semibold text-slate-800 truncate">' + escHtml(step.name) + '</span>' +
+                                '<span class="text-[10px] px-1.5 py-0.5 rounded font-medium shrink-0 ' + srcTagClass + '">' + escHtml(step.source) + '</span>' +
+                            '</div>' +
+                            controlsHtml +
+                        '</div>' +
+                        '<div class="flex items-center justify-between gap-2 mt-1">' +
+                            '<p class="text-[11px] text-slate-500 font-mono truncate" title="' + escHtml(step.condition) + '">' + escHtml(step.condition) + '</p>' +
+                            '<span class="text-[10px] px-1.5 py-0.5 rounded-full border font-medium shrink-0 ' + (actionBadgeClass[step.actionType] || actionBadgeClass.proxy) + '">' + escHtml(step.action) + '</span>' +
+                        '</div>' +
+                    '</div>' +
+                '</div>';
+            }).join('');
+        }
+
+        // ============================================================
+        // 4. 结构化节点源编辑器 + 分批安全测活 + 备份恢复
+        // ============================================================
+        function parseNodeMetaClient(uri) {
+            const lower = (uri || '').toLowerCase();
+            let proto = 'NODE';
+            let name = '';
+            let hostPort = '';
+            try {
+                if (lower.startsWith('vmess://')) {
+                    proto = 'VMESS';
+                    const obj = JSON.parse(b64DecodeUtf8Client(uri.slice(8).trim()));
+                    name = obj.ps || '';
+                    hostPort = (obj.add || '') + (obj.port ? ':' + obj.port : '');
+                } else if (lower.startsWith('ssr://')) {
+                    proto = 'SSR';
+                    const dec = b64DecodeUtf8Client(uri.slice(6).trim());
+                    const m = dec.match(/[?&]remarks=([^&]+)/);
+                    name = m ? b64DecodeUtf8Client(m[1]) : '';
+                    const parts = dec.split('/?')[0].split(':');
+                    if (parts.length >= 6) hostPort = parts.slice(0, parts.length - 5).join(':') + ':' + parts[parts.length - 5];
+                } else {
+                    const schemeEnd = uri.indexOf('://');
+                    if (schemeEnd > 0) {
+                        const s = uri.slice(0, schemeEnd).toLowerCase();
+                        proto = (s === 'hysteria2' || s === 'hy2') ? 'HY2' : (s === 'wireguard' || s === 'wg') ? 'WG' : s.toUpperCase();
+                    }
+                    const hashIdx = uri.lastIndexOf('#');
+                    if (hashIdx !== -1) {
+                        try { name = decodeURIComponent(uri.slice(hashIdx + 1)); } catch (e) { name = uri.slice(hashIdx + 1); }
+                    }
+                    if (lower.startsWith('ss://')) {
+                        const body = (hashIdx === -1 ? uri.slice(5) : uri.slice(5, hashIdx)).split('?')[0];
+                        if (body.includes('@')) hostPort = body.slice(body.lastIndexOf('@') + 1);
+                        else {
+                            const dec = b64DecodeUtf8Client(body);
+                            if (dec.includes('@')) hostPort = dec.slice(dec.lastIndexOf('@') + 1);
+                        }
+                    } else {
+                        const u = new URL(uri.replace(/^[a-z0-9+.-]+:\\/\\//i, 'https://'));
+                        hostPort = u.hostname + (u.port ? ':' + u.port : '');
+                    }
+                }
+            } catch (e) {}
+            return { proto: proto, name: name || hostPort || '未命名节点', hostPort: hostPort || '解析异常' };
+        }
+
+        function renameNodeUriClient(uri, newName) {
+            const clean = String(newName || '').trim();
+            if (!clean) return uri;
+            if (uri.toLowerCase().startsWith('vmess://')) {
+                try {
+                    const obj = JSON.parse(b64DecodeUtf8Client(uri.slice(8).trim()));
+                    obj.ps = clean;
+                    return 'vmess://' + b64EncodeUtf8Client(JSON.stringify(obj));
+                } catch (e) { return uri; }
+            }
+            const hashIdx = uri.lastIndexOf('#');
+            const base = hashIdx === -1 ? uri : uri.slice(0, hashIdx);
+            return base + '#' + encodeURIComponent(clean);
+        }
+
+        function parseRawTextToSourceItems(rawText) {
+            const lines = String(rawText || '').split(/[\\r\\n]+/);
+            const items = [];
+            lines.forEach(function(rawLine) {
+                const trimmed = rawLine.trim();
+                if (!trimmed) return;
+                let disabled = false;
+                let body = trimmed;
+                if (trimmed.startsWith('#')) {
+                    const uncommented = trimmed.replace(/^#+\\s*/, '');
+                    if (/^(https?:\\/\\/|[a-z0-9+.-]+:\\/\\/)/i.test(uncommented)) {
+                        disabled = true;
+                        body = uncommented;
+                    } else {
+                        items.push({ type: 'comment', raw: trimmed, enabled: true });
+                        return;
+                    }
+                }
+                if (/^https?:\\/\\//i.test(body) && !/@/.test(body.split(/\\s+#/)[0])) {
+                    const m = body.match(/^(https?:\\/\\/\\S+?)(?:\\s+#\\s*(.+))?$/i);
+                    const url = m ? m[1] : body;
+                    const alias = m && m[2] ? m[2].trim() : '';
+                    items.push({ type: 'sub', url: url, alias: alias, enabled: !disabled });
+                } else {
+                    const meta = parseNodeMetaClient(body);
+                    items.push({ type: 'node', uri: body, proto: meta.proto, name: meta.name, hostPort: meta.hostPort, enabled: !disabled });
+                }
+            });
+            return items;
+        }
+
+        function serializeSourceItemsToRaw(items) {
+            return items.map(function(it) {
+                if (it.type === 'comment') return it.raw;
+                const prefix = it.enabled ? '' : '# ';
+                if (it.type === 'sub') {
+                    return prefix + it.url + (it.alias ? ' #' + it.alias : '');
+                }
+                return prefix + it.uri;
+            }).join('\\n');
+        }
+
+        function syncSourceItemsToTextarea() {
+            const el = document.getElementById('nodeContent');
+            if (el) el.value = serializeSourceItemsToRaw(sourceItems);
+            renderNodeSourceList();
+        }
+
+        function onRawNodeTextareaInput() {
+            const el = document.getElementById('nodeContent');
+            if (!el) return;
+            sourceItems = parseRawTextToSourceItems(el.value);
+            updateSourceStatsText();
+        }
+
+        function switchNodeEditorView(view) {
+            nodeEditorView = view;
+            const isVisual = view === 'visual';
+            if (isVisual) {
+                const el = document.getElementById('nodeContent');
+                sourceItems = parseRawTextToSourceItems(el ? el.value : '');
+                renderNodeSourceList();
+            }
+            document.getElementById('node-visual-editor').classList.toggle('hidden', !isVisual);
+            document.getElementById('node-raw-editor').classList.toggle('hidden', isVisual);
+            document.getElementById('ne-btn-visual').className = isVisual
+                ? 'px-2.5 py-1 rounded-md text-xs font-medium bg-white text-indigo-600 shadow-sm transition'
+                : 'px-2.5 py-1 rounded-md text-xs font-medium text-slate-500 hover:text-slate-700 transition';
+            document.getElementById('ne-btn-raw').className = !isVisual
+                ? 'px-2.5 py-1 rounded-md text-xs font-medium bg-white text-indigo-600 shadow-sm transition'
+                : 'px-2.5 py-1 rounded-md text-xs font-medium text-slate-500 hover:text-slate-700 transition';
+        }
+
+        function setSourceFilter(filter) {
+            sourceFilter = filter;
+            ['all', 'sub', 'node', 'disabled'].forEach(function(k) {
+                const btn = document.getElementById('sf-' + k);
+                if (!btn) return;
+                btn.className = (k === filter)
+                    ? 'px-2.5 py-1 rounded-md bg-white text-indigo-600 font-medium shadow-sm'
+                    : 'px-2.5 py-1 rounded-md text-slate-500';
+            });
+            renderNodeSourceList();
+        }
+
+        function toggleQuickAdd(mode) {
+            document.getElementById('quickAddSubBox').classList.toggle('hidden', mode !== 'sub');
+            document.getElementById('quickAddNodeBox').classList.toggle('hidden', mode !== 'node');
+        }
+
+        function confirmAddSub() {
+            const urlEl = document.getElementById('newSubUrl');
+            const aliasEl = document.getElementById('newSubAlias');
+            const url = (urlEl.value || '').trim();
+            if (!/^https?:\\/\\//i.test(url)) {
+                showSaveToast('❌ 请输入有效的 http:// 或 https:// 订阅链接', true);
+                return;
+            }
+            sourceItems.unshift({ type: 'sub', url: url, alias: (aliasEl.value || '').trim(), enabled: true });
+            urlEl.value = '';
+            aliasEl.value = '';
+            toggleQuickAdd('none');
+            syncSourceItemsToTextarea();
+            showSaveToast('已添加订阅源（别忘了点击右上「保存」）', false);
+        }
+
+        function confirmAddNodes() {
+            const el = document.getElementById('newNodesInput');
+            let raw = (el.value || '').trim();
+            if (!raw) return;
+            if (!raw.includes('://') && /^[A-Za-z0-9+/_-\\s]+={0,2}$/.test(raw) && raw.length > 20) {
+                try {
+                    const decoded = b64DecodeUtf8Client(raw);
+                    if (decoded.includes('://')) raw = decoded;
+                } catch (e) {}
+            }
+            const lines = raw.split(/[\\r\\n]+/).map(function(s) { return s.trim(); }).filter(function(s) { return s && s.includes('://'); });
+            if (lines.length === 0) {
+                showSaveToast('❌ 未识别到有效节点 URI', true);
+                return;
+            }
+            let added = 0;
+            const existing = new Set(sourceItems.filter(function(i) { return i.type === 'node'; }).map(function(i) { return i.uri; }));
+            lines.forEach(function(line) {
+                if (existing.has(line)) return;
+                existing.add(line);
+                const meta = parseNodeMetaClient(line);
+                sourceItems.push({ type: 'node', uri: line, proto: meta.proto, name: meta.name, hostPort: meta.hostPort, enabled: true });
+                added++;
+            });
+            el.value = '';
+            toggleQuickAdd('none');
+            syncSourceItemsToTextarea();
+            showSaveToast('已导入 ' + added + ' 条手动节点（别忘了点击右上「保存」）', false);
+        }
+
+        function toggleSourceItemEnabled(idx) {
+            sourceItems[idx].enabled = !sourceItems[idx].enabled;
+            syncSourceItemsToTextarea();
+        }
+
+        function moveSourceItem(idx, dir) {
+            const t = idx + dir;
+            if (t < 0 || t >= sourceItems.length) return;
+            const tmp = sourceItems[idx];
+            sourceItems[idx] = sourceItems[t];
+            sourceItems[t] = tmp;
+            syncSourceItemsToTextarea();
+        }
+
+        function removeSourceItem(idx) {
+            sourceItems.splice(idx, 1);
+            syncSourceItemsToTextarea();
+        }
+
+        function editSourceAliasOrName(idx) {
+            const item = sourceItems[idx];
+            if (!item) return;
+            if (item.type === 'sub') {
+                const next = prompt('修改订阅源别名（留空则使用域名）:', item.alias || '');
+                if (next === null) return;
+                item.alias = next.trim();
+                syncSourceItemsToTextarea();
+            } else if (item.type === 'node') {
+                const next = prompt('修改手动节点名称:', item.name || '');
+                if (next === null || !next.trim()) return;
+                item.uri = renameNodeUriClient(item.uri, next.trim());
+                item.name = next.trim();
+                syncSourceItemsToTextarea();
+            }
+        }
+
+        function copySourceItemText(idx) {
+            const item = sourceItems[idx];
+            if (!item) return;
+            const text = item.type === 'sub' ? item.url : item.uri;
+            if (navigator.clipboard && navigator.clipboard.writeText) {
+                navigator.clipboard.writeText(text).then(function() { showSaveToast('✅ 已复制到剪贴板', false); });
+            }
+        }
+
+        function dedupSourceEntries() {
+            const seen = new Set();
+            let removed = 0;
+            sourceItems = sourceItems.filter(function(it) {
+                if (it.type === 'comment') return true;
+                const key = it.type === 'sub' ? ('sub:' + it.url) : ('node:' + it.uri);
+                if (seen.has(key)) { removed++; return false; }
+                seen.add(key);
+                return true;
+            });
+            syncSourceItemsToTextarea();
+            showSaveToast(removed > 0 ? ('✅ 已去重 ' + removed + ' 条重复记录') : '未发现重复记录', false);
+        }
+
+        function removeDeadManualNodes() {
+            let removed = 0;
+            sourceItems = sourceItems.filter(function(it) {
+                if (it.type !== 'node') return true;
+                const p = nodeProbeCache[it.uri];
+                if (p && (p.status === 'fail' || p.status === 'invalid')) {
+                    removed++;
+                    return false;
+                }
+                return true;
+            });
+            syncSourceItemsToTextarea();
+            showSaveToast(removed > 0 ? ('✅ 已移除 ' + removed + ' 个失效手动节点（请点击保存）') : '没有已标记失效的手动节点', false);
+        }
+
+        function updateSourceStatsText() {
+            const el = document.getElementById('sourceStatsText');
+            if (!el) return;
+            let subs = 0, nodes = 0, disabled = 0, dead = 0;
+            sourceItems.forEach(function(it) {
+                if (it.type === 'sub') subs++;
+                else if (it.type === 'node') {
+                    nodes++;
+                    const p = nodeProbeCache[it.uri];
+                    if (p && (p.status === 'fail' || p.status === 'invalid')) dead++;
+                }
+                if (!it.enabled) disabled++;
+            });
+            el.textContent = '订阅源 ' + subs + ' 个 · 手动节点 ' + nodes + ' 个' + (disabled > 0 ? (' · 已停用 ' + disabled + ' 个') : '') + (dead > 0 ? (' · 失效 ' + dead + ' 个') : '');
+            const cleanBtn = document.getElementById('cleanDeadBtn');
+            if (cleanBtn) cleanBtn.classList.toggle('hidden', dead === 0);
+        }
+
+        function renderProbeBadge(uri) {
+            const p = nodeProbeCache[uri];
+            if (!p) return '<span class="text-[10px] px-1.5 py-0.5 rounded bg-slate-100 text-slate-400">未测活</span>';
+            if (p.status === 'testing') return '<span class="text-[10px] px-1.5 py-0.5 rounded bg-sky-50 text-sky-600"><i class="fa-solid fa-spinner fa-spin mr-1"></i>测活中</span>';
+            if (p.status === 'ok') return '<span class="text-[10px] px-1.5 py-0.5 rounded bg-emerald-50 text-emerald-700 font-medium" title="' + escHtml(p.detail) + '">' + escHtml(p.method) + ' ' + p.latencyMs + 'ms</span>';
+            if (p.status === 'udp') return '<span class="text-[10px] px-1.5 py-0.5 rounded bg-amber-50 text-amber-700 font-medium" title="' + escHtml(p.detail) + '">UDP · DNS✓</span>';
+            return '<span class="text-[10px] px-1.5 py-0.5 rounded bg-rose-50 text-rose-600 font-medium" title="' + escHtml(p.detail) + '">不可用</span>';
+        }
+
+        function renderNodeSourceList() {
+            updateSourceStatsText();
+            const listEl = document.getElementById('nodeSourceList');
+            if (!listEl) return;
+            const kw = (document.getElementById('nodeSearchInput').value || '').trim().toLowerCase();
+
+            const filtered = sourceItems.map(function(item, idx) { return { item: item, idx: idx }; }).filter(function(entry) {
+                const it = entry.item;
+                if (it.type === 'comment') return false;
+                if (sourceFilter === 'sub' && it.type !== 'sub') return false;
+                if (sourceFilter === 'node' && it.type !== 'node') return false;
+                if (sourceFilter === 'disabled' && it.enabled) return false;
+                if (kw) {
+                    const hay = it.type === 'sub'
+                        ? (it.alias + ' ' + it.url).toLowerCase()
+                        : (it.name + ' ' + it.proto + ' ' + it.hostPort + ' ' + it.uri).toLowerCase();
+                    if (!hay.includes(kw)) return false;
+                }
+                return true;
+            });
+
+            if (filtered.length === 0) {
+                listEl.innerHTML = '<div class="text-center py-6 border border-dashed border-slate-300 rounded-xl bg-slate-50/60 text-xs text-slate-400">暂无匹配的订阅源或手动节点，点击上方按钮快速添加</div>';
+                return;
+            }
+
+            listEl.innerHTML = filtered.map(function(entry) {
+                const it = entry.item;
+                const idx = entry.idx;
+                const dimClass = it.enabled ? 'bg-white border-slate-200 hover:border-indigo-300' : 'bg-slate-50 border-slate-200/70 opacity-60';
+
+                if (it.type === 'sub') {
+                    let host = it.url;
+                    try { host = new URL(it.url).hostname; } catch (e) {}
+                    return '<div class="rounded-xl border p-2.5 transition ' + dimClass + '">' +
+                        '<div class="flex items-center justify-between gap-2">' +
+                            '<div class="flex items-center gap-2 min-w-0">' +
+                                '<span class="text-[10px] font-bold px-1.5 py-0.5 rounded bg-indigo-50 text-indigo-600 shrink-0">订阅</span>' +
+                                '<span class="text-xs font-semibold text-slate-700 truncate">' + escHtml(it.alias || host) + '</span>' +
+                                (!it.enabled ? '<span class="text-[10px] px-1.5 py-0.5 rounded bg-slate-200 text-slate-500">已停用</span>' : '') +
+                            '</div>' +
+                            '<div class="flex items-center gap-1 shrink-0">' +
+                                '<button type="button" onclick="editSourceAliasOrName(' + idx + ')" title="编辑别名" class="p-1 text-slate-400 hover:text-indigo-600 text-xs"><i class="fa-regular fa-pen-to-square"></i></button>' +
+                                '<button type="button" onclick="copySourceItemText(' + idx + ')" title="复制链接" class="p-1 text-slate-400 hover:text-indigo-600 text-xs"><i class="fa-regular fa-copy"></i></button>' +
+                                '<button type="button" onclick="moveSourceItem(' + idx + ',-1)" title="上移" class="p-1 text-slate-400 hover:text-indigo-600 text-xs"><i class="fa-solid fa-arrow-up"></i></button>' +
+                                '<button type="button" onclick="moveSourceItem(' + idx + ',1)" title="下移" class="p-1 text-slate-400 hover:text-indigo-600 text-xs"><i class="fa-solid fa-arrow-down"></i></button>' +
+                                '<input type="checkbox" ' + (it.enabled ? 'checked' : '') + ' onchange="toggleSourceItemEnabled(' + idx + ')" title="启用/停用" class="accent-indigo-600 cursor-pointer mx-1">' +
+                                '<button type="button" onclick="removeSourceItem(' + idx + ')" title="删除" class="p-1 text-slate-400 hover:text-rose-500 text-xs"><i class="fa-regular fa-trash-can"></i></button>' +
+                            '</div>' +
+                        '</div>' +
+                        '<p class="text-[11px] text-slate-400 font-mono truncate mt-1">' + escHtml(it.url) + '</p>' +
+                    '</div>';
+                }
+
+                const probeInfo = nodeProbeCache[it.uri];
+                const probeErrLine = (probeInfo && (probeInfo.status === 'fail' || probeInfo.status === 'invalid'))
+                    ? '<p class="text-[11px] text-rose-500 mt-1">' + escHtml(probeInfo.detail) + '</p>'
+                    : '';
+
+                return '<div class="rounded-xl border p-2.5 transition ' + dimClass + '">' +
+                    '<div class="flex items-center justify-between gap-2">' +
+                        '<div class="flex items-center gap-2 min-w-0">' +
+                            '<span class="text-[10px] font-bold px-1.5 py-0.5 rounded bg-emerald-50 text-emerald-700 shrink-0">' + escHtml(it.proto) + '</span>' +
+                            '<span class="text-xs font-semibold text-slate-700 truncate">' + escHtml(it.name) + '</span>' +
+                            renderProbeBadge(it.uri) +
+                        '</div>' +
+                        '<div class="flex items-center gap-1 shrink-0">' +
+                            '<button type="button" onclick="probeSingleManualNode(' + idx + ')" title="实时测活" class="px-1.5 py-0.5 rounded bg-sky-50 hover:bg-sky-100 text-sky-700 text-[11px] font-medium transition"><i class="fa-solid fa-bolt mr-0.5"></i>测活</button>' +
+                            '<button type="button" onclick="editSourceAliasOrName(' + idx + ')" title="重命名节点" class="p-1 text-slate-400 hover:text-indigo-600 text-xs"><i class="fa-regular fa-pen-to-square"></i></button>' +
+                            '<button type="button" onclick="copySourceItemText(' + idx + ')" title="复制 URI" class="p-1 text-slate-400 hover:text-indigo-600 text-xs"><i class="fa-regular fa-copy"></i></button>' +
+                            '<input type="checkbox" ' + (it.enabled ? 'checked' : '') + ' onchange="toggleSourceItemEnabled(' + idx + ')" title="启用/停用" class="accent-indigo-600 cursor-pointer mx-1">' +
+                            '<button type="button" onclick="removeSourceItem(' + idx + ')" title="删除" class="p-1 text-slate-400 hover:text-rose-500 text-xs"><i class="fa-regular fa-trash-can"></i></button>' +
+                        '</div>' +
+                    '</div>' +
+                    '<p class="text-[11px] text-slate-400 font-mono truncate mt-1">' + escHtml(it.hostPort) + '</p>' +
+                    probeErrLine +
+                '</div>';
+            }).join('');
+        }
+
+        async function probeSingleManualNode(idx) {
+            const item = sourceItems[idx];
+            if (!item || item.type !== 'node') return;
+            nodeProbeCache[item.uri] = { status: 'testing' };
+            renderNodeSourceList();
+
+            try {
+                const res = await safeFetchJson(buildApiUrl('check_node'), {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ uri: item.uri })
+                });
+                const data = res.data;
+                if (data && data.ok && data.results && data.results[0]) {
+                    nodeProbeCache[item.uri] = data.results[0];
+                } else {
+                    nodeProbeCache[item.uri] = { status: 'fail', detail: (data && data.error) || '测活失败' };
+                }
+            } catch (err) {
+                nodeProbeCache[item.uri] = { status: 'fail', detail: err.message || String(err) };
+            }
+            renderNodeSourceList();
+        }
+
+        async function probeAllManualNodes() {
+            const activeNodes = sourceItems.filter(function(it) { return it.type === 'node' && it.enabled; });
+            if (activeNodes.length === 0) {
+                showSaveToast('当前没有启用的手动直填节点', false);
+                return;
+            }
+            const btn = document.getElementById('probeManualAllBtn');
+            btn.disabled = true;
+            activeNodes.forEach(function(it) { nodeProbeCache[it.uri] = { status: 'testing' }; });
+            renderNodeSourceList();
+
+            let okCount = 0, udpCount = 0, failCount = 0, doneCount = 0;
+            const batchSize = 6;
+            try {
+                for (let i = 0; i < activeNodes.length; i += batchSize) {
+                    const chunk = activeNodes.slice(i, i + batchSize);
+                    btn.innerHTML = '<i class="fa-solid fa-spinner fa-spin mr-1"></i>测活中 ' + doneCount + '/' + activeNodes.length;
+                    const res = await safeFetchJson(buildApiUrl('check_node'), {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({ uris: chunk.map(function(t) { return t.uri; }) })
+                    });
+                    const data = res.data;
+                    if (!data || !data.ok) throw new Error((data && data.error) || '批量测活失败');
+                    (data.results || []).forEach(function(r) {
+                        nodeProbeCache[r.uri] = r;
+                        if (r.status === 'ok') okCount++;
+                        else if (r.status === 'udp') udpCount++;
+                        else failCount++;
+                    });
+                    doneCount += chunk.length;
+                    renderNodeSourceList();
+                }
+                showSaveToast('✅ 手动节点测活完成：可用 ' + okCount + ' · UDP ' + udpCount + ' · 失效 ' + failCount, failCount > 0);
+            } catch (err) {
+                showSaveToast('❌ ' + (err.message || err), true);
+            } finally {
+                btn.disabled = false;
+                btn.innerHTML = '<i class="fa-solid fa-stethoscope mr-1"></i>测活全部手动节点';
+            }
+        }
+
+        async function restoreBackupKV() {
+            if (!APP_CFG.hasKV) return;
+            if (!confirm('确认从 KV 加载上一保存版本的节点源到当前编辑器？（加载后需点击「保存」才会覆盖线上数据）')) return;
+            try {
+                const res = await safeFetchJson(buildApiUrl('backup'));
+                const data = res.data;
+                if (!data || !data.ok) throw new Error((data && data.error) || '读取备份失败');
+                document.getElementById('nodeContent').value = data.content || '';
+                sourceItems = parseRawTextToSourceItems(data.content || '');
+                renderNodeSourceList();
+                showSaveToast('✅ 已恢复上一版本备份到编辑器，确认无误后请点击「保存」', false);
+            } catch (err) {
+                showSaveToast('❌ ' + (err.message || err), true);
+            }
+        }
+
+        function showSaveToast(text, isError) {
+            const msg = document.getElementById('saveMsg');
+            if (!msg) return;
+            msg.innerText = text;
+            msg.className = 'text-right text-xs h-4 font-medium ' + (isError ? 'text-rose-600' : 'text-emerald-600');
+        }
+
+        // ============================================================
+        // 5. 链接生成、二维码、保存与全量健康检测
+        // ============================================================
         function getActiveRenameValue() {
             const mode = document.getElementById('renameMode').value;
             if (mode === 'custom') return document.getElementById('customPrefixInput').value.trim();
@@ -1707,15 +3466,12 @@ async function renderUI(request, env, ctx) {
             params.append('target', target);
             params.append('group_by_country', isGroup ? 'true' : 'false');
 
-            // 基础规则
             if (baseRuleMode === 'multi') {
-                const checked = Array.from(document.querySelectorAll('.rule-check:checked')).map(function(el) { return el.value; });
-                params.append('selectedRules', checked.length > 0 ? JSON.stringify(checked) : 'minimal');
+                params.append('selectedRules', baseRulesOrder.length > 0 ? JSON.stringify(baseRulesOrder) : 'minimal');
             } else {
                 params.append('selectedRules', document.getElementById('selectedRules').value || 'minimal');
             }
 
-            // 叠加自定义规则（自动压缩 JSON 缩短链接）
             const activeCustom = getActiveCustomRulesPayload();
             if (activeCustom.length > 0) {
                 params.append('customRules', JSON.stringify(activeCustom));
@@ -1724,7 +3480,6 @@ async function renderUI(request, env, ctx) {
                 }
             }
 
-            // 节点清洗、过滤与自动重命名参数
             const cleanEnabled = document.getElementById('cleanCheck').checked;
             const includeVal = document.getElementById('includeInput').value.trim();
             const excludeVal = document.getElementById('excludeInput').value.trim();
@@ -1735,7 +3490,6 @@ async function renderUI(request, env, ctx) {
             if (excludeVal) params.append('exclude', excludeVal);
             if (renameVal) params.append('rename', renameVal);
 
-            // 高级参数
             const lang = langSelect.value;
             const ua = uaInput.value.trim();
             const configId = configIdInput.value.trim();
@@ -1767,6 +3521,7 @@ async function renderUI(request, env, ctx) {
 
             if (isQRVisible) renderQRCode(finalUrl);
             updateImportButton(target, finalUrl);
+            renderRoutingChain();
         }
 
         function toggleQRCode() {
@@ -1796,11 +3551,8 @@ async function renderUI(request, env, ctx) {
             container.innerHTML = '';
             try {
                 new QRCode(container, {
-                    text: text,
-                    width: 192,
-                    height: 192,
-                    colorDark: '#0f172a',
-                    colorLight: '#ffffff',
+                    text: text, width: 192, height: 192,
+                    colorDark: '#0f172a', colorLight: '#ffffff',
                     correctLevel: QRCode.CorrectLevel.L
                 });
             } catch (e) {
@@ -1858,8 +3610,7 @@ async function renderUI(request, env, ctx) {
             }
         }
 
-        // ---------------- 保存 KV 与健康检测 ----------------
-        function saveNodes() {
+        async function saveNodes() {
             if (!APP_CFG.hasKV) return;
             const btn = document.getElementById('saveBtn');
             const msg = document.getElementById('saveMsg');
@@ -1870,69 +3621,70 @@ async function renderUI(request, env, ctx) {
             msg.innerText = '正在保存...';
             msg.className = 'text-right text-xs h-4 font-medium text-indigo-500';
 
-            fetch(window.location.href, { method: 'POST', body: content })
-                .then(function(res) { return res.json().then(function(d) { return { ok: res.ok, data: d }; }); })
-                .then(function(r) {
-                    if (r.ok && r.data && r.data.ok) {
-                        msg.innerText = '✅ ' + (r.data.message || '保存成功');
-                        msg.className = 'text-right text-xs h-4 font-medium text-emerald-600';
-                        setTimeout(function() { msg.innerText = ''; }, 2500);
-                    } else {
-                        throw new Error((r.data && r.data.error) || '保存失败');
-                    }
-                })
-                .catch(function(err) {
-                    msg.innerText = '❌ ' + (err.message || '保存失败');
-                    msg.className = 'text-right text-xs h-4 font-medium text-rose-600';
-                })
-                .finally(function() {
-                    btn.disabled = false;
-                    btn.classList.remove('opacity-70', 'cursor-not-allowed');
-                });
+            try {
+                const res = await safeFetchJson(window.location.href, { method: 'POST', body: content });
+                if (res.ok && res.data && res.data.ok) {
+                    msg.innerText = '✅ ' + (res.data.message || '保存成功');
+                    msg.className = 'text-right text-xs h-4 font-medium text-emerald-600';
+                    setTimeout(function() { msg.innerText = ''; }, 2500);
+                } else {
+                    throw new Error((res.data && res.data.error) || '保存失败');
+                }
+            } catch (err) {
+                msg.innerText = '❌ ' + (err.message || '保存失败');
+                msg.className = 'text-right text-xs h-4 font-medium text-rose-600';
+            } finally {
+                btn.disabled = false;
+                btn.classList.remove('opacity-70', 'cursor-not-allowed');
+            }
         }
 
-        function runHealthCheckUI() {
+        async function runHealthCheckUI() {
             const btn = document.getElementById('checkBtn');
             const panel = document.getElementById('healthPanel');
             const summaryGrid = document.getElementById('healthSummaryGrid');
             const protocolsBar = document.getElementById('healthProtocolsBar');
             const sourceList = document.getElementById('healthSourceList');
+            const manualWrap = document.getElementById('healthManualDetailWrap');
 
             btn.disabled = true;
             btn.classList.add('opacity-70', 'cursor-not-allowed');
             btn.innerHTML = '<i class="fa-solid fa-spinner fa-spin"></i><span>检测中...</span>';
             panel.classList.remove('hidden');
-            summaryGrid.innerHTML = '<div class="col-span-full text-center py-6 text-xs text-slate-400"><i class="fa-solid fa-spinner fa-spin mr-1.5"></i>正在并发探测所有订阅源并统计清洗结果...</div>';
+            manualWrap.classList.add('hidden');
+            summaryGrid.innerHTML = '<div class="col-span-full text-center py-6 text-xs text-slate-400"><i class="fa-solid fa-spinner fa-spin mr-1.5"></i>正在并发探测所有远程订阅源并对手动节点执行真实 TCP/HTTP/DNS 测活...</div>';
             protocolsBar.innerHTML = '';
             sourceList.innerHTML = '';
 
-            const checkUrl = APP_CFG.origin + '/' + encodeURIComponent(APP_CFG.token) + '?action=check';
             const payload = {
                 content: document.getElementById('nodeContent').value,
+                probeManual: true,
                 clean: document.getElementById('cleanCheck').checked,
                 include: document.getElementById('includeInput').value.trim(),
                 exclude: document.getElementById('excludeInput').value.trim(),
                 rename: getActiveRenameValue()
             };
 
-            fetch(checkUrl, {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify(payload)
-            })
-            .then(function(res) { return res.json(); })
-            .then(function(data) {
+            try {
+                const res = await safeFetchJson(buildApiUrl('check'), {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify(payload)
+                });
+                const data = res.data;
                 if (!data || !data.ok) throw new Error((data && data.error) || '检测失败');
+                (data.manualNodes || []).forEach(function(n) {
+                    nodeProbeCache[n.uri] = n;
+                });
+                renderNodeSourceList();
                 renderHealthReport(data);
-            })
-            .catch(function(err) {
+            } catch (err) {
                 summaryGrid.innerHTML = '<div class="col-span-full text-xs text-rose-600 bg-rose-50 border border-rose-200 rounded-xl p-3">❌ 检测失败: ' + escHtml(err.message || err) + '</div>';
-            })
-            .finally(function() {
+            } finally {
                 btn.disabled = false;
                 btn.classList.remove('opacity-70', 'cursor-not-allowed');
-                btn.innerHTML = '<i class="fa-solid fa-heart-pulse"></i><span>健康检测与统计</span>';
-            });
+                btn.innerHTML = '<i class="fa-solid fa-heart-pulse"></i><span>全量健康检测</span>';
+            }
         }
 
         function renderHealthReport(data) {
@@ -1941,14 +3693,14 @@ async function renderUI(request, env, ctx) {
 
             const cards = [
                 { label: '远程源状态', val: s.healthySources + ' / ' + s.totalSources, cls: s.failedSources > 0 ? 'text-amber-600' : 'text-emerald-600' },
-                { label: '有效节点', val: s.validNodes, cls: 'text-indigo-600' },
-                { label: '清洗/过滤', val: s.filteredOut, cls: 'text-slate-600' },
-                { label: '平均耗时', val: s.avgLatencyMs + ' ms', cls: s.avgLatencyMs > 3000 ? 'text-amber-600' : 'text-emerald-600' }
+                { label: '手动节点测活', val: (s.manualAlive + s.manualUdp) + ' / ' + s.manualTotal, cls: s.manualFailed > 0 ? 'text-rose-600' : 'text-emerald-600' },
+                { label: '有效总节点', val: s.validNodes + ' (滤' + s.filteredOut + ')', cls: 'text-indigo-600' },
+                { label: '远程平均耗时', val: s.avgLatencyMs + ' ms', cls: s.avgLatencyMs > 3000 ? 'text-amber-600' : 'text-emerald-600' }
             ];
             document.getElementById('healthSummaryGrid').innerHTML = cards.map(function(c) {
                 return '<div class="bg-slate-50 border border-slate-200 rounded-xl p-3 text-center">' +
                     '<p class="text-[11px] text-slate-400">' + c.label + '</p>' +
-                    '<p class="text-base font-bold mt-0.5 ' + c.cls + '">' + escHtml(String(c.val)) + '</p>' +
+                    '<p class="text-sm font-bold mt-0.5 ' + c.cls + '">' + escHtml(String(c.val)) + '</p>' +
                 '</div>';
             }).join('');
 
@@ -1965,7 +3717,7 @@ async function renderUI(request, env, ctx) {
                     ? '<span class="w-2 h-2 rounded-full bg-emerald-500 shrink-0"></span>'
                     : '<span class="w-2 h-2 rounded-full bg-rose-500 shrink-0"></span>';
                 const latencyBadge = src.origin === 'INLINE'
-                    ? '<span class="text-[10px] px-1.5 py-0.5 rounded bg-slate-100 text-slate-500">本地</span>'
+                    ? '<span class="text-[10px] px-1.5 py-0.5 rounded bg-sky-50 text-sky-700">' + (src.latencyMs > 0 ? ('均 ' + src.latencyMs + 'ms') : '本地直填') + '</span>'
                     : '<span class="text-[10px] px-1.5 py-0.5 rounded ' + (src.ok ? 'bg-emerald-50 text-emerald-700' : 'bg-rose-50 text-rose-600') + '">' + (src.ok ? (src.latencyMs + 'ms') : ('异常 ' + (src.status || ''))) + '</span>';
                 let trafficHtml = '';
                 if (src.userinfo && src.userinfo.totalBytes > 0) {
@@ -1992,9 +3744,39 @@ async function renderUI(request, env, ctx) {
                     errHtml +
                 '</div>';
             }).join('') : '<p class="text-xs text-slate-400 text-center py-3">当前没有任何节点或订阅源</p>';
+
+            const manualNodes = data.manualNodes || [];
+            const manualWrap = document.getElementById('healthManualDetailWrap');
+            if (manualNodes.length > 0) {
+                manualWrap.classList.remove('hidden');
+                document.getElementById('healthManualDetailList').innerHTML = manualNodes.map(function(n) {
+                    const pill = n.status === 'ok'
+                        ? '<span class="text-[10px] px-2 py-0.5 rounded-full bg-emerald-50 text-emerald-700 font-medium">' + escHtml(n.method) + ' ' + n.latencyMs + 'ms</span>'
+                        : (n.status === 'udp'
+                            ? '<span class="text-[10px] px-2 py-0.5 rounded-full bg-amber-50 text-amber-700 font-medium">UDP · DNS✓</span>'
+                            : '<span class="text-[10px] px-2 py-0.5 rounded-full bg-rose-50 text-rose-600 font-medium">不可用</span>');
+                    return '<div class="border border-slate-200 rounded-lg px-3 py-2 bg-white flex items-center justify-between gap-2">' +
+                        '<div class="min-w-0">' +
+                            '<div class="flex items-center gap-1.5">' +
+                                '<span class="text-[10px] font-bold px-1.5 py-0.5 rounded bg-slate-100 text-slate-600">' + escHtml(n.protocol) + '</span>' +
+                                '<span class="text-xs font-medium text-slate-700 truncate">' + escHtml(n.name) + '</span>' +
+                            '</div>' +
+                            '<p class="text-[11px] text-slate-400 font-mono truncate mt-0.5">' + escHtml((n.host ? (n.host + ':' + n.port) : '') + ' · ' + n.detail) + '</p>' +
+                        '</div>' +
+                        '<div class="shrink-0">' + pill + '</div>' +
+                    '</div>';
+                }).join('');
+            } else {
+                manualWrap.classList.add('hidden');
+            }
         }
 
         // 初始化页面状态
+        if (APP_CFG.isAdmin) {
+            const rawEl = document.getElementById('nodeContent');
+            sourceItems = parseRawTextToSourceItems(rawEl ? rawEl.value : '');
+            renderNodeSourceList();
+        }
         loadCustomRulesFromStorage();
         setTarget('auto');
         toggleBaseRuleMode('preset');
