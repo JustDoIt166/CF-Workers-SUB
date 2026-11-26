@@ -1,7 +1,15 @@
-name = "sub-worker"
+# name 决定 workers.dev 地址：<name>.<你的账号子域>.workers.dev
+# 想访问 sub.haha112.workers.dev 就必须让 name = "sub"
+name = "sub"
 main = "_worker.js"
 compatibility_date = "2025-07-23"
+workers_dev = true
 keep_vars = true
+
+# 自定义域（想用自己域名时取消注释，并删掉该主机名下所有 A/AAAA 记录）
+# routes = [
+#   { pattern = "sub.example.com", custom_domain = true }
+# ]
 
 #[[kv_namespaces]]
 #binding = "KV"			#KV绑定名默认不可修改

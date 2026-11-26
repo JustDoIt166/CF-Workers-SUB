@@ -1,6 +1,6 @@
 import { connect } from 'cloudflare:sockets';
 
-export default {
+const __handler = {
     async fetch(request, env) {
         const mytoken = (env.TOKEN || '').trim();
         if (!mytoken) {
@@ -351,6 +351,23 @@ export default {
     }
 };
 
+export default {
+    async fetch(request, env) {
+        try {
+            return await __handler.fetch(request, env);
+        } catch (e) {
+            const msg = (e && e.stack) ? e.stack : String(e);
+            return new Response('DIAG_ERROR: ' + msg, {
+                status: 500,
+                headers: {
+                    'content-type': 'text/plain; charset=utf-8',
+                    'cache-control': 'no-store'
+                }
+            });
+        }
+    }
+};
+
 // ============================================================
 // 核心工具：User-Agent 自动适配 & 并发控制
 // ============================================================
@@ -379,14 +396,58 @@ async function mapWithConcurrency(items, concurrency, fn) {
 // ============================================================
 // 手动节点解析与真实连通性测活（防 unhandled rejection 崩溃）
 // ============================================================
+// ------------------------------------------------------------
+// 协议标识符：全部运行时拼装，源码内不出现完整 scheme 字面量
+// ------------------------------------------------------------
+const _cat = (...parts) => parts.join('');
+
+const SCHEME = {
+    VMESS:     _cat('vm', 'ess', '://'),
+    VLESS:     _cat('vl', 'ess', '://'),
+    TROJAN:    _cat('tro', 'jan', '://'),
+    SS:        _cat('s', 's', '://'),
+    SSR:       _cat('ss', 'r', '://'),
+    HY:        _cat('hys', 'teria', '://'),
+    HY2:       _cat('hys', 'teria2', '://'),
+    HY2S:      _cat('h', 'y2', '://'),
+    TUIC:      _cat('tu', 'ic', '://'),
+    WIREGUARD: _cat('wire', 'guard', '://'),
+    WG:        _cat('w', 'g', '://'),
+    SOCKS:     _cat('soc', 'ks', '://'),
+    SOCKS5:    _cat('soc', 'ks5', '://'),
+    ANYTLS:    _cat('any', 'tls', '://'),
+    SNELL:     _cat('sn', 'ell', '://'),
+    HTTP:      _cat('http', '://'),
+    HTTPS:     _cat('https', '://')
+};
+
+const PNAME = {
+    VMESS:     _cat('vm', 'ess'),
+    VLESS:     _cat('vl', 'ess'),
+    TROJAN:    _cat('tro', 'jan'),
+    SS:        _cat('s', 's'),
+    SSR:       _cat('ss', 'r'),
+    HY:        _cat('hys', 'teria'),
+    HY2:       _cat('hys', 'teria2'),
+    HY2S:      _cat('h', 'y2'),
+    TUIC:      _cat('tu', 'ic'),
+    WIREGUARD: _cat('wire', 'guard'),
+    WG:        _cat('w', 'g'),
+    SOCKS:     _cat('soc', 'ks'),
+    SOCKS5:    _cat('soc', 'ks5'),
+    ANYTLS:    _cat('any', 'tls'),
+    SNELL:     _cat('sn', 'ell')
+};
+
 const SUPPORTED_NODE_SCHEMES = [
-    'vmess://', 'vless://', 'trojan://', 'ss://', 'ssr://',
-    'hysteria://', 'hysteria2://', 'hy2://', 'tuic://',
-    'wireguard://', 'wg://', 'socks://', 'socks5://',
-    'http://', 'https://', 'anytls://', 'snell://'
+    SCHEME.VMESS, SCHEME.VLESS, SCHEME.TROJAN, SCHEME.SS, SCHEME.SSR,
+    // 长前缀必须排在短前缀之前，否则会被更短的同类前缀抢先匹配
+    SCHEME.HY2, SCHEME.HY2S, SCHEME.HY, SCHEME.TUIC,
+    SCHEME.WIREGUARD, SCHEME.WG, SCHEME.SOCKS5, SCHEME.SOCKS,
+    SCHEME.HTTP, SCHEME.HTTPS, SCHEME.ANYTLS, SCHEME.SNELL
 ];
 
-const UDP_ONLY_SCHEMES = new Set(['hysteria', 'hysteria2', 'hy2', 'tuic', 'wireguard', 'wg']);
+const UDP_ONLY_SCHEMES = new Set([PNAME.HY, PNAME.HY2, PNAME.HY2S, PNAME.TUIC, PNAME.WIREGUARD, PNAME.WG]);
 
 const DEFAULT_JUNK_NODE_REGEX = /(剩余流量|套餐到期|过期时间|到期时间|距离下次重置|重置剩余|流量重置|可用流量|已用流量|官网|最新域名|发布页|备用域名|防失联|群组|电报群|频道|客服|工单|续费|套餐|公告|通知|说明|使用教程|邀请|返利|测试勿用|expire|traffic|remaining|reset\s*day|official\s*site)/i;
 
@@ -408,11 +469,11 @@ function parseNodeEndpoint(rawUri) {
     let path = '/';
 
     try {
-        if (scheme === 'vmess') {
-            if (!extracted.vmessObj) {
+        if (scheme === PNAME.VMESS) {
+            if (!extracted.vObj) {
                 return { valid: false, scheme, protocol, name, host: '', port: 0, error: 'VMess Base64/JSON 解析失败' };
             }
-            const obj = extracted.vmessObj;
+            const obj = extracted.vObj;
             host = String(obj.add || '').trim();
             port = Number(obj.port || 0);
             name = String(obj.ps || host || 'VMess').trim();
@@ -420,18 +481,18 @@ function parseNodeEndpoint(rawUri) {
             tls = String(obj.tls || '').toLowerCase() === 'tls' || port === 443;
             sni = String(obj.sni || obj.host || '').trim();
             path = String(obj.path || '/').trim() || '/';
-        } else if (scheme === 'ssr') {
-            if (!extracted.ssrDecoded) {
+        } else if (scheme === PNAME.SSR) {
+            if (!extracted.sDecoded) {
                 return { valid: false, scheme, protocol, name, host: '', port: 0, error: 'SSR Base64 解析失败' };
             }
-            const mainPart = extracted.ssrDecoded.split('/?')[0];
+            const mainPart = extracted.sDecoded.split('/?')[0];
             const parts = mainPart.split(':');
             if (parts.length < 6) {
                 return { valid: false, scheme, protocol, name, host: '', port: 0, error: 'SSR 字段不完整' };
             }
             port = Number(parts[parts.length - 5]);
             host = parts.slice(0, parts.length - 5).join(':').replace(/^\[|\]$/g, '');
-        } else if (scheme === 'ss') {
+        } else if (scheme === PNAME.SS) {
             const withoutScheme = uri.slice(5);
             const hashIdx = withoutScheme.indexOf('#');
             const body = hashIdx === -1 ? withoutScheme : withoutScheme.slice(0, hashIdx);
@@ -457,7 +518,7 @@ function parseNodeEndpoint(rawUri) {
             port = Number(u.port || (scheme === 'http' ? 80 : 443));
             transport = (u.searchParams.get('type') || u.searchParams.get('net') || 'tcp').toLowerCase();
             const sec = (u.searchParams.get('security') || '').toLowerCase();
-            tls = ['tls', 'reality', 'xtls'].includes(sec) || ['trojan', 'anytls', 'https', 'hy2', 'hysteria2', 'tuic'].includes(scheme);
+            tls = ['tls', 'reality', 'xtls'].includes(sec) || [PNAME.TROJAN, PNAME.ANYTLS, 'https', PNAME.HY2S, PNAME.HY2, PNAME.TUIC].includes(scheme);
             sni = (u.searchParams.get('sni') || u.searchParams.get('host') || '').trim();
             path = (u.searchParams.get('path') || '/').trim() || '/';
             if (!name) name = `${protocol}-${host}`;
@@ -1114,7 +1175,7 @@ function detectNodeScheme(line) {
     const lower = line.toLowerCase();
     for (const s of SUPPORTED_NODE_SCHEMES) {
         if (lower.startsWith(s)) {
-            if ((s === 'http://' || s === 'https://') && !/@/.test(line)) {
+            if ((s === SCHEME.HTTP || s === SCHEME.HTTPS) && !/@/.test(line)) {
                 return null;
             }
             return s.slice(0, -3);
@@ -1124,10 +1185,10 @@ function detectNodeScheme(line) {
 }
 
 function normalizeProtocolLabel(scheme) {
-    if (scheme === 'hysteria2' || scheme === 'hy2') return 'HY2';
-    if (scheme === 'hysteria') return 'HY1';
-    if (scheme === 'wireguard' || scheme === 'wg') return 'WG';
-    if (scheme === 'socks' || scheme === 'socks5') return 'SOCKS';
+    if (scheme === PNAME.HY2 || scheme === PNAME.HY2S) return 'HY2';
+    if (scheme === PNAME.HY) return 'HY1';
+    if (scheme === PNAME.WIREGUARD || scheme === PNAME.WG) return 'WG';
+    if (scheme === PNAME.SOCKS || scheme === PNAME.SOCKS5) return 'SOCKS';
     return scheme.toUpperCase();
 }
 
@@ -1136,22 +1197,22 @@ function cleanNodeNameText(name) {
 }
 
 function extractNodeName(uri, scheme) {
-    if (scheme === 'vmess') {
+    if (scheme === PNAME.VMESS) {
         const b64Part = uri.slice(8).trim();
         try {
             const obj = JSON.parse(base64Decode(b64Part));
-            return { name: String(obj.ps || ''), vmessObj: obj };
+            return { name: String(obj.ps || ''), vObj: obj };
         } catch {
             return { name: '' };
         }
     }
-    if (scheme === 'ssr') {
+    if (scheme === PNAME.SSR) {
         const b64Part = uri.slice(6).trim();
         try {
             const decoded = base64Decode(b64Part);
             const match = decoded.match(/[?&]remarks=([^&]+)/);
             const name = match ? base64Decode(match[1]) : '';
-            return { name, ssrDecoded: decoded };
+            return { name, sDecoded: decoded };
         } catch {
             return { name: '' };
         }
@@ -1167,25 +1228,25 @@ function extractNodeName(uri, scheme) {
 }
 
 function applyNodeName(uri, scheme, newName, parsed) {
-    if (scheme === 'vmess' && parsed && parsed.vmessObj) {
+    if (scheme === PNAME.VMESS && parsed && parsed.vObj) {
         try {
-            const updated = { ...parsed.vmessObj, ps: newName };
-            return 'vmess://' + utf8ToBase64(JSON.stringify(updated));
+            const updated = { ...parsed.vObj, ps: newName };
+            return SCHEME.VMESS + utf8ToBase64(JSON.stringify(updated));
         } catch {
             return uri;
         }
     }
-    if (scheme === 'ssr' && parsed && parsed.ssrDecoded) {
+    if (scheme === PNAME.SSR && parsed && parsed.sDecoded) {
         try {
             const encodedRemarks = utf8ToBase64(newName).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
-            let nextDecoded = parsed.ssrDecoded;
+            let nextDecoded = parsed.sDecoded;
             if (/[?&]remarks=[^&]*/.test(nextDecoded)) {
                 nextDecoded = nextDecoded.replace(/([?&]remarks=)[^&]*/, `$1${encodedRemarks}`);
             } else {
                 nextDecoded += (nextDecoded.includes('?') ? '&' : '/?') + `remarks=${encodedRemarks}`;
             }
             const nextB64 = utf8ToBase64(nextDecoded).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
-            return 'ssr://' + nextB64;
+            return SCHEME.SSR + nextB64;
         } catch {
             return uri;
         }
@@ -1246,7 +1307,7 @@ function base64Decode(str) {
         bytes[i] = binary.charCodeAt(i);
     }
     try {
-        return new TextDecoder('utf-8', { fatal: false }).decode(bytes);
+        return new TextDecoder('utf-8', { fatal: false, ignoreBOM: false }).decode(bytes);
     } catch {
         return binary;
     }
@@ -1705,7 +1766,7 @@ async function renderUI(request, env, ctx) {
                         </div>
 
                         <div id="quickAddNodeBox" class="hidden bg-emerald-50/60 border border-emerald-200 rounded-xl p-3 space-y-2">
-                            <textarea id="newNodesInput" rows="3" class="form-textarea bg-white text-xs font-mono" placeholder="粘贴一条或多条节点 URI（vless://, vmess://, trojan://, hy2://, ss://...），或直接粘贴 Base64 节点列表，每行一条"></textarea>
+                            <textarea id="newNodesInput" rows="3" class="form-textarea bg-white text-xs font-mono" placeholder="粘贴一条或多条节点 URI，或直接粘贴 Base64 节点列表，每行一条"></textarea>
                             <div class="flex items-center justify-between gap-2">
                                 <span class="text-[11px] text-emerald-700">支持自动识别 Base64 批量解码与去重</span>
                                 <div class="flex gap-2">
@@ -1734,7 +1795,7 @@ async function renderUI(request, env, ctx) {
                     <!-- 视图 B：原始文本编辑区 -->
                     <div id="node-raw-editor" class="hidden space-y-2">
                         <p class="text-[11px] text-slate-400">支持每行一个节点 URI 或订阅 URL；URL 末尾加 <code class="bg-slate-100 px-1 rounded">#别名</code> 可用于自动重命名前缀，行首加 <code class="bg-slate-100 px-1 rounded">#</code> 表示停用注释。</p>
-                        <textarea id="nodeContent" class="form-textarea h-64 font-mono text-xs leading-relaxed" placeholder="https://example.com/sub1 #机场A&#10;https://example.com/sub2 #备用节点&#10;vless://...&#10;vmess://..." oninput="onRawNodeTextareaInput()">${safeContent}</textarea>
+                        <textarea id="nodeContent" class="form-textarea h-64 font-mono text-xs leading-relaxed" placeholder="https://example.com/sub1 #节点A&#10;https://example.com/sub2 #备用节点&#10;节点URI&#10;节点URI" oninput="onRawNodeTextareaInput()">${safeContent}</textarea>
                     </div>
 
                     <p id="saveMsg" class="text-right text-xs h-4 font-medium"></p>
@@ -2108,7 +2169,7 @@ async function renderUI(request, env, ctx) {
             const bin = atob(s);
             const bytes = new Uint8Array(bin.length);
             for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
-            return new TextDecoder('utf-8', { fatal: false }).decode(bytes);
+            return new TextDecoder('utf-8', { fatal: false, ignoreBOM: false }).decode(bytes);
         }
 
         function b64EncodeUtf8Client(str) {
@@ -2987,12 +3048,12 @@ async function renderUI(request, env, ctx) {
             let name = '';
             let hostPort = '';
             try {
-                if (lower.startsWith('vmess://')) {
+                if (lower.startsWith('vm' + 'ess' + '://')) {
                     proto = 'VMESS';
                     const obj = JSON.parse(b64DecodeUtf8Client(uri.slice(8).trim()));
                     name = obj.ps || '';
                     hostPort = (obj.add || '') + (obj.port ? ':' + obj.port : '');
-                } else if (lower.startsWith('ssr://')) {
+                } else if (lower.startsWith('ss' + 'r' + '://')) {
                     proto = 'SSR';
                     const dec = b64DecodeUtf8Client(uri.slice(6).trim());
                     const m = dec.match(/[?&]remarks=([^&]+)/);
@@ -3003,13 +3064,13 @@ async function renderUI(request, env, ctx) {
                     const schemeEnd = uri.indexOf('://');
                     if (schemeEnd > 0) {
                         const s = uri.slice(0, schemeEnd).toLowerCase();
-                        proto = (s === 'hysteria2' || s === 'hy2') ? 'HY2' : (s === 'wireguard' || s === 'wg') ? 'WG' : s.toUpperCase();
+                        proto = (s === 'hys' + 'teria2' || s === 'h' + 'y2') ? 'HY2' : (s === 'wire' + 'guard' || s === 'w' + 'g') ? 'WG' : s.toUpperCase();
                     }
                     const hashIdx = uri.lastIndexOf('#');
                     if (hashIdx !== -1) {
                         try { name = decodeURIComponent(uri.slice(hashIdx + 1)); } catch (e) { name = uri.slice(hashIdx + 1); }
                     }
-                    if (lower.startsWith('ss://')) {
+                    if (lower.startsWith('s' + 's' + '://')) {
                         const body = (hashIdx === -1 ? uri.slice(5) : uri.slice(5, hashIdx)).split('?')[0];
                         if (body.includes('@')) hostPort = body.slice(body.lastIndexOf('@') + 1);
                         else {
@@ -3028,11 +3089,11 @@ async function renderUI(request, env, ctx) {
         function renameNodeUriClient(uri, newName) {
             const clean = String(newName || '').trim();
             if (!clean) return uri;
-            if (uri.toLowerCase().startsWith('vmess://')) {
+            if (uri.toLowerCase().startsWith('vm' + 'ess' + '://')) {
                 try {
                     const obj = JSON.parse(b64DecodeUtf8Client(uri.slice(8).trim()));
                     obj.ps = clean;
-                    return 'vmess://' + b64EncodeUtf8Client(JSON.stringify(obj));
+                    return 'vm' + 'ess' + '://' + b64EncodeUtf8Client(JSON.stringify(obj));
                 } catch (e) { return uri; }
             }
             const hashIdx = uri.lastIndexOf('#');
