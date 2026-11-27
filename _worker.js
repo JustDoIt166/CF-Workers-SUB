@@ -246,6 +246,7 @@ const __handler = {
 
         const reqSelectedRules = url.searchParams.get('selectedRules') || 'minimal';
         const reqCustomRules = url.searchParams.get('customRules');
+        const reqRuleOrder = url.searchParams.get('ruleOrder');
         const reqGroup = url.searchParams.has('group_by_country') ? url.searchParams.get('group_by_country') : 'false';
         const reqPin = url.searchParams.get('pin') || 'false';
         const reqLang = url.searchParams.get('lang');
@@ -286,6 +287,7 @@ const __handler = {
 
         const hasCustomRules = Boolean(reqCustomRules && reqCustomRules.trim() !== '[]' && reqCustomRules.trim().length > 2);
         backendParams.set('selectedRules', reqSelectedRules);
+        if (reqRuleOrder) backendParams.set('ruleOrder', reqRuleOrder);
         if (hasCustomRules) {
             backendParams.set('customRules', reqCustomRules);
             if (reqPin === 'true') backendParams.set('pin', 'true');
@@ -1971,6 +1973,7 @@ async function renderUI(request, env, ctx) {
 
         let baseRuleMode = 'preset';
         let baseRulesOrder = ['Private', 'Location:CN', 'Non-China'];
+        let ruleChainOrder = [];
         let isQRVisible = false;
         let copyTimer = null;
         let customRulesState = [];
@@ -2298,7 +2301,12 @@ async function renderUI(request, env, ctx) {
             const rightPin = document.getElementById('chainPinCheck');
             if (leftPin) leftPin.checked = checked;
             if (rightPin) rightPin.checked = checked;
+            const order = getRuleChainOrder();
+            const custom = order.filter(function(token) { return token.startsWith('custom:'); });
+            const base = order.filter(function(token) { return token.startsWith('rule:'); });
+            ruleChainOrder = checked ? custom.concat(base) : base.concat(custom);
             updateLink();
+            renderRoutingChain();
         }
 
         document.addEventListener('click', function(e) {
@@ -2651,6 +2659,38 @@ async function renderUI(request, env, ctx) {
             return (PRESET_RULES_MAP[preset] || PRESET_RULES_MAP.minimal).slice();
         }
 
+        function syncRuleChainOrder() {
+            const baseTokens = getResolvedBaseRules().map(function(name) { return 'rule:' + name; });
+            const customTokens = getActiveCustomRulesEntries().map(function(_, index) { return 'custom:' + index; });
+            const available = baseTokens.concat(customTokens);
+            const availableSet = new Set(available);
+            ruleChainOrder = ruleChainOrder.filter(function(token) { return availableSet.has(token); });
+            available.forEach(function(token) {
+                if (ruleChainOrder.indexOf(token) === -1) ruleChainOrder.push(token);
+            });
+            return ruleChainOrder;
+        }
+
+        function getRuleChainOrder() {
+            return syncRuleChainOrder().slice();
+        }
+
+        function moveRuleChainToken(token, direction) {
+            const order = getRuleChainOrder();
+            const index = order.indexOf(token);
+            const target = index + direction;
+            if (index < 0 || target < 0 || target >= order.length) return;
+            const moved = order.splice(index, 1)[0];
+            order.splice(target, 0, moved);
+            ruleChainOrder = order;
+            if (token.startsWith('rule:') && baseRuleMode !== 'multi') {
+                baseRulesOrder = getResolvedBaseRules();
+                toggleBaseRuleMode('multi', true);
+            }
+            updateLink();
+            renderRoutingChain();
+        }
+
         function ensureMultiBaseModeFromCurrent() {
             if (baseRuleMode !== 'multi') {
                 baseRulesOrder = getResolvedBaseRules();
@@ -2756,58 +2796,33 @@ async function renderUI(request, env, ctx) {
             syncStateToJsonAndRender();
         }
 
-        function moveChainStep(kind, refIdx, dir) {
-            const isPin = document.getElementById('pinCheck').checked;
-            if (kind === 'base') {
-                ensureMultiBaseModeFromCurrent();
-                const target = refIdx + dir;
-                if (target >= 0 && target < baseRulesOrder.length) {
-                    const tmp = baseRulesOrder[refIdx];
-                    baseRulesOrder[refIdx] = baseRulesOrder[target];
-                    baseRulesOrder[target] = tmp;
-                    syncBaseCheckboxesFromOrder();
-                    updateLink();
-                } else if (dir === -1 && refIdx === 0 && isPin && getActiveCustomRulesEntries().length > 0) {
-                    onPinToggle(false);
-                } else if (dir === 1 && refIdx === baseRulesOrder.length - 1 && !isPin && getActiveCustomRulesEntries().length > 0) {
-                    onPinToggle(true);
-                }
-            } else if (kind === 'custom') {
-                const activeEntries = getActiveCustomRulesEntries();
-                const posInActive = activeEntries.findIndex(function(e) { return e.origIdx === refIdx; });
-                if (posInActive === -1) return;
-                const nextActivePos = posInActive + dir;
-                if (nextActivePos >= 0 && nextActivePos < activeEntries.length) {
-                    const idxA = activeEntries[posInActive].origIdx;
-                    const idxB = activeEntries[nextActivePos].origIdx;
-                    const tmp = customRulesState[idxA];
-                    customRulesState[idxA] = customRulesState[idxB];
-                    customRulesState[idxB] = tmp;
-                    syncStateToJsonAndRender();
-                } else if (dir === -1 && posInActive === 0 && !isPin) {
-                    onPinToggle(true);
-                } else if (dir === 1 && posInActive === activeEntries.length - 1 && isPin) {
-                    onPinToggle(false);
-                }
-            }
+        function moveChainStep(token, dir) {
+            moveRuleChainToken(token, dir);
         }
 
-        function removeChainStep(kind, refIdx) {
-            if (kind === 'base') {
+        function removeChainStep(token) {
+            if (token.startsWith('rule:')) {
+                const name = token.slice(5);
                 ensureMultiBaseModeFromCurrent();
                 if (baseRulesOrder.length <= 1) {
                     alert('至少需保留 1 条基础分流规则');
                     return;
                 }
-                baseRulesOrder.splice(refIdx, 1);
+                baseRulesOrder = baseRulesOrder.filter(function(rule) { return rule !== name; });
                 syncBaseCheckboxesFromOrder();
-                updateLink();
                 if (chainAddMode === 'base') renderAvailableBaseChips();
-            } else if (kind === 'custom') {
-                customRulesState.splice(refIdx, 1);
+            } else if (token.startsWith('custom:')) {
+                const activeIndex = Number(token.slice(7));
+                const activeEntries = getActiveCustomRulesEntries();
+                const entry = activeEntries[activeIndex];
+                if (!entry) return;
+                customRulesState.splice(entry.origIdx, 1);
                 openPickerKey = '';
                 syncStateToJsonAndRender();
             }
+            ruleChainOrder = ruleChainOrder.filter(function(item) { return item !== token; });
+            updateLink();
+            renderRoutingChain();
         }
 
         function buildRoutingChainSteps() {
@@ -2818,6 +2833,7 @@ async function renderUI(request, env, ctx) {
             const baseSteps = baseNames.map(function(name, idx) {
                 const meta = BASE_RULE_META[name] || { action: '独立分流组', actionType: 'group', desc: name, sample: [] };
                 return {
+                    token: 'rule:' + name,
                     kind: 'base',
                     refIdx: idx,
                     source: baseRuleMode === 'multi' ? '基础多选' : '基础预设',
@@ -2844,6 +2860,7 @@ async function renderUI(request, env, ctx) {
                 const isReject = /广告|拦截|屏蔽|ad|reject|block/i.test(lowerName) || (r.site || '').includes('category-ads');
                 const isDirect = /直连|内网|私有|direct|lan|local/i.test(lowerName) || (r.ip_cidr || '').includes('192.168.');
                 return {
+                    token: 'custom:' + customEntries.indexOf(entry),
                     kind: 'custom',
                     refIdx: entry.origIdx,
                     source: isPin ? '自定义 · 置顶' : '自定义 · 叠加',
@@ -2857,7 +2874,11 @@ async function renderUI(request, env, ctx) {
                 };
             });
 
-            const ordered = isPin ? customSteps.concat(baseSteps) : baseSteps.concat(customSteps);
+            const baseByToken = new Map(baseSteps.map(function(step) { return [step.token, step]; }));
+            const customByToken = new Map(customSteps.map(function(step) { return [step.token, step]; }));
+            const ordered = getRuleChainOrder().map(function(token) {
+                return baseByToken.get(token) || customByToken.get(token);
+            }).filter(Boolean);
             ordered.push({
                 kind: 'final',
                 refIdx: -1,
@@ -2961,7 +2982,7 @@ async function renderUI(request, env, ctx) {
             const noticeBox = document.getElementById('chainNoticeBox');
             if (customCount > 0 && !isPin) {
                 noticeBox.className = 'text-[11px] rounded-xl px-3 py-2 border bg-amber-50 border-amber-200 text-amber-800';
-                noticeBox.innerHTML = '<i class="fa-solid fa-lightbulb mr-1"></i>自定义规则当前在基础规则<strong>之后</strong>；可勾选上方 <strong>自定义置顶</strong> 或点击自定义规则的 ↑ 箭头将其提至最前。';
+                noticeBox.innerHTML = '<i class="fa-solid fa-lightbulb mr-1"></i>规则链路支持基础规则与自定义规则<strong>逐项交错排序</strong>；可直接使用每一项的 ↑ ↓ 按钮调整优先级。';
                 noticeBox.classList.remove('hidden');
             } else if (customCount > 0 && isPin) {
                 noticeBox.className = 'text-[11px] rounded-xl px-3 py-2 border bg-indigo-50 border-indigo-200 text-indigo-700';
@@ -3014,9 +3035,9 @@ async function renderUI(request, env, ctx) {
                 const controlsHtml = step.isFinal ? '' : (
                     '<div class="flex items-center gap-0.5 shrink-0 ml-1">' +
                         (step.isCustom ? '<button type="button" onclick="focusEditCustomRule(' + step.refIdx + ')" title="编辑规则详情" class="p-1 text-slate-400 hover:text-purple-600 text-[11px]"><i class="fa-regular fa-pen-to-square"></i></button>' : '') +
-                        '<button type="button" onclick="moveChainStep(\\'' + step.kind + '\\',' + step.refIdx + ',-1)" title="上移提高优先级" class="p-1 text-slate-400 hover:text-indigo-600 text-[11px]"><i class="fa-solid fa-arrow-up"></i></button>' +
-                        '<button type="button" onclick="moveChainStep(\\'' + step.kind + '\\',' + step.refIdx + ',1)" title="下移降低优先级" class="p-1 text-slate-400 hover:text-indigo-600 text-[11px]"><i class="fa-solid fa-arrow-down"></i></button>' +
-                        '<button type="button" onclick="removeChainStep(\\'' + step.kind + '\\',' + step.refIdx + ')" title="从链路移除" class="p-1 text-slate-400 hover:text-rose-500 text-[11px]"><i class="fa-solid fa-xmark"></i></button>' +
+                        '<button type="button" onclick="moveChainStep(\\'' + step.token + '\\',-1)" title="上移提高优先级" class="p-1 text-slate-400 hover:text-indigo-600 text-[11px]"><i class="fa-solid fa-arrow-up"></i></button>' +
+                        '<button type="button" onclick="moveChainStep(\\'' + step.token + '\\',1)" title="下移降低优先级" class="p-1 text-slate-400 hover:text-indigo-600 text-[11px]"><i class="fa-solid fa-arrow-down"></i></button>' +
+                        '<button type="button" onclick="removeChainStep(\\'' + step.token + '\\')" title="从链路移除" class="p-1 text-slate-400 hover:text-rose-500 text-[11px]"><i class="fa-solid fa-xmark"></i></button>' +
                     '</div>'
                 );
 
@@ -3532,6 +3553,8 @@ async function renderUI(request, env, ctx) {
             } else {
                 params.append('selectedRules', document.getElementById('selectedRules').value || 'minimal');
             }
+
+            params.append('ruleOrder', JSON.stringify(getRuleChainOrder()));
 
             const activeCustom = getActiveCustomRulesPayload();
             if (activeCustom.length > 0) {
