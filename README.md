@@ -98,5 +98,21 @@
 | SUBAPI | `SUBAPI.cmliussss.net` | ❌ | clash、singbox等 订阅转换后端 | 
 | SUBCONFIG | [https://raw.github.../ACL4SSR_Online_MultiCountry.ini](https://raw.githubusercontent.com/cmliu/ACL4SSR/main/Clash/config/ACL4SSR_Online_MultiCountry.ini) | ❌ | clash、singbox等 订阅转换配置文件 | 
 
+## 🔗 链式代理
+
+管理面板的「代理链路」输入框支持按流量顺序填写节点名称，例如：
+
+```text
+入口节点, 中继节点, 出口节点
+```
+
+生成的 Sing-Box、Mihomo/Clash 和 Surge 订阅会分别使用 `detour`、`dialer-proxy` 和 `underlying-proxy`。节点名称必须与清洗和重命名后的最终名称一致。Xray 仍然使用原始订阅透传，不应用代理链路。
+
+API 调用也可以直接传递参数：
+
+```text
+https://example.com/auto?target=singbox&proxy_chain=入口节点,中继节点,出口节点
+```
+
 
 

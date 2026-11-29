@@ -255,6 +255,7 @@ const __handler = {
         const reqEnableClashUi = url.searchParams.get('enable_clash_ui');
         const reqExternalController = url.searchParams.get('external_controller');
         const reqExternalUi = url.searchParams.get('external_ui_download_url');
+        const reqProxyChain = (url.searchParams.get('proxy_chain') || '').trim();
         const rawConfig = url.searchParams.get('config');
         const normalizedConfig = normalizeConfig(rawConfig);
 
@@ -299,6 +300,7 @@ const __handler = {
         if (reqEnableClashUi === 'true') backendParams.set('enable_clash_ui', 'true');
         if (reqExternalController) backendParams.set('external_controller', reqExternalController);
         if (reqExternalUi) backendParams.set('external_ui_download_url', reqExternalUi);
+        if (reqProxyChain && targetPath !== 'xray') backendParams.set('proxy_chain', reqProxyChain);
 
         const ruleLabel = (() => {
             if (hasCustomRules) return 'custom';
@@ -1483,6 +1485,26 @@ async function renderUI(request, env, ctx) {
                         </p>
                     </div>
 
+                    <!-- 代理链路 -->
+                    <div id="proxyChainBox" class="rounded-xl border border-cyan-200 bg-cyan-50/60 p-4 space-y-3">
+                        <div class="flex items-start justify-between gap-3">
+                            <div>
+                                <p class="text-sm font-semibold text-slate-800 flex items-center gap-2">
+                                    <i class="fa-solid fa-route text-cyan-600"></i>代理链路
+                                    <span class="text-[10px] font-medium px-2 py-0.5 rounded-full bg-cyan-100 text-cyan-700">可选</span>
+                                </p>
+                                <p class="text-[11px] text-slate-500 mt-1">让出口节点通过入口节点连接，按实际流量顺序填写节点名称。</p>
+                            </div>
+                            <span id="proxyChainStatus" class="text-[11px] font-medium text-slate-400 shrink-0">未启用</span>
+                        </div>
+                        <div class="flex items-center gap-2">
+                            <span class="text-[11px] font-semibold text-cyan-700 shrink-0">流量方向</span>
+                            <span id="proxyChainPreview" class="text-[11px] font-mono text-slate-500 truncate">入口 → 中继 → 出口</span>
+                        </div>
+                        <input id="proxyChainInput" type="text" class="form-input bg-white text-xs font-mono" placeholder="Entry, Relay, Exit" oninput="updateProxyChainPreview(); updateLink()">
+                        <p id="proxyChainHint" class="text-[11px] text-slate-500">示例：<code class="bg-white border border-cyan-100 px-1 rounded">香港入口, 日本中继, 美国出口</code>。节点名称必须与清洗后的最终名称一致。</p>
+                    </div>
+
                     <hr class="border-slate-100">
 
                     <!-- 基础分流规则 -->
@@ -2222,7 +2244,40 @@ async function renderUI(request, env, ctx) {
             document.getElementById('autoTargetHint').classList.toggle('hidden', target !== 'auto');
             document.getElementById('clashUiBox').classList.toggle('hidden', target !== 'clash' && target !== 'auto');
             document.getElementById('quickImportRow').classList.toggle('hidden', target !== 'auto');
+            const chainBox = document.getElementById('proxyChainBox');
+            const chainHint = document.getElementById('proxyChainHint');
+            const chainInput = document.getElementById('proxyChainInput');
+            const chainUnsupported = target === 'xray';
+            if (chainBox) chainBox.classList.toggle('opacity-60', chainUnsupported);
+            if (chainInput) chainInput.disabled = chainUnsupported;
+            if (chainHint && chainUnsupported) chainHint.innerHTML = '<i class="fa-solid fa-circle-info mr-1"></i>Xray 当前为原始订阅透传，不会应用代理链路。';
+            if (chainHint && !chainUnsupported) chainHint.innerHTML = '示例：<code class="bg-white border border-cyan-100 px-1 rounded">香港入口, 日本中继, 美国出口</code>。节点名称必须与清洗后的最终名称一致。';
             updateLink();
+        }
+
+        function getProxyChainNodes() {
+            const input = document.getElementById('proxyChainInput');
+            if (!input) return [];
+            return input.value.split(',').map(function(name) { return name.trim(); }).filter(Boolean);
+        }
+
+        function updateProxyChainPreview() {
+            const nodes = getProxyChainNodes();
+            const preview = document.getElementById('proxyChainPreview');
+            const status = document.getElementById('proxyChainStatus');
+            if (!preview || !status) return;
+            if (nodes.length === 0) {
+                preview.innerText = '入口 → 中继 → 出口';
+                preview.className = 'text-[11px] font-mono text-slate-500 truncate';
+                status.innerText = '未启用';
+                status.className = 'text-[11px] font-medium text-slate-400 shrink-0';
+                return;
+            }
+            const duplicate = new Set(nodes).size !== nodes.length;
+            preview.innerText = nodes.join('  →  ');
+            preview.className = 'text-[11px] font-mono truncate ' + (duplicate ? 'text-rose-600' : 'text-cyan-700');
+            status.innerText = duplicate ? '节点重复' : (nodes.length < 2 ? '至少需要 2 个节点' : nodes.length + ' 段链路');
+            status.className = 'text-[11px] font-medium shrink-0 ' + (duplicate || nodes.length < 2 ? 'text-rose-600' : 'text-emerald-600');
         }
 
         function syncBaseCheckboxesFromOrder() {
@@ -3581,6 +3636,7 @@ async function renderUI(request, env, ctx) {
             const enableClashUi = enableClashUiInput.checked;
             const externalController = externalControllerInput.value.trim();
             const externalUi = externalUiInput.value.trim();
+            const proxyChain = getProxyChainNodes();
 
             if (lang) params.append('lang', lang);
             if (ua) params.append('ua', ua);
@@ -3589,6 +3645,7 @@ async function renderUI(request, env, ctx) {
             if (enableClashUi) params.append('enable_clash_ui', 'true');
             if (externalController) params.append('external_controller', externalController);
             if (externalUi) params.append('external_ui_download_url', externalUi);
+            if (proxyChain.length >= 2 && target !== 'xray') params.append('proxy_chain', proxyChain.join(','));
 
             const finalUrl = baseUrl + '?' + params.toString();
             document.getElementById('finalLink').value = finalUrl;
@@ -3863,6 +3920,7 @@ async function renderUI(request, env, ctx) {
         }
         loadCustomRulesFromStorage();
         setTarget('auto');
+        updateProxyChainPreview();
         toggleBaseRuleMode('preset');
     </script>
 </body>
