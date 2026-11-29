@@ -256,6 +256,7 @@ const __handler = {
         const reqExternalController = url.searchParams.get('external_controller');
         const reqExternalUi = url.searchParams.get('external_ui_download_url');
         const reqProxyChain = (url.searchParams.get('proxy_chain') || '').trim();
+        const reqProxyGroups = (url.searchParams.get('proxy_groups') || '').trim();
         const rawConfig = url.searchParams.get('config');
         const normalizedConfig = normalizeConfig(rawConfig);
 
@@ -301,6 +302,7 @@ const __handler = {
         if (reqExternalController) backendParams.set('external_controller', reqExternalController);
         if (reqExternalUi) backendParams.set('external_ui_download_url', reqExternalUi);
         if (reqProxyChain && targetPath !== 'xray') backendParams.set('proxy_chain', reqProxyChain);
+        if (reqProxyGroups && targetPath !== 'xray') backendParams.set('proxy_groups', reqProxyGroups);
 
         const ruleLabel = (() => {
             if (hasCustomRules) return 'custom';
@@ -1505,6 +1507,24 @@ async function renderUI(request, env, ctx) {
                         <p id="proxyChainHint" class="text-[11px] text-slate-500">示例：<code class="bg-white border border-cyan-100 px-1 rounded">香港入口, 日本中继, 美国出口</code>。节点名称必须与清洗后的最终名称一致。</p>
                     </div>
 
+                    <!-- 自定义节点分组 -->
+                    <div id="proxyGroupsBox" class="rounded-xl border border-violet-200 bg-violet-50/50 p-4 space-y-3">
+                        <div class="flex items-start justify-between gap-3">
+                            <div>
+                                <p class="text-sm font-semibold text-slate-800 flex items-center gap-2">
+                                    <i class="fa-solid fa-layer-group text-violet-600"></i>自定义节点分组
+                                    <span class="text-[10px] font-medium px-2 py-0.5 rounded-full bg-violet-100 text-violet-700">可选</span>
+                                </p>
+                                <p class="text-[11px] text-slate-500 mt-1">按节点名称创建自己的选择组或测速组，成员用逗号分隔。</p>
+                            </div>
+                            <button type="button" onclick="addProxyGroup()" class="text-[11px] px-2.5 py-1.5 rounded-lg bg-white border border-violet-200 text-violet-700 hover:bg-violet-100 transition font-medium shrink-0">
+                                <i class="fa-solid fa-plus mr-1"></i>添加分组
+                            </button>
+                        </div>
+                        <div id="proxyGroupsList" class="space-y-2"></div>
+                        <p id="proxyGroupsEmpty" class="text-[11px] text-slate-400 border border-dashed border-violet-200 rounded-lg px-3 py-2">暂未创建分组。分组名称和节点名称需要与最终订阅中的名称一致。</p>
+                    </div>
+
                     <hr class="border-slate-100">
 
                     <!-- 基础分流规则 -->
@@ -2278,6 +2298,72 @@ async function renderUI(request, env, ctx) {
             preview.className = 'text-[11px] font-mono truncate ' + (duplicate ? 'text-rose-600' : 'text-cyan-700');
             status.innerText = duplicate ? '节点重复' : (nodes.length < 2 ? '至少需要 2 个节点' : nodes.length + ' 段链路');
             status.className = 'text-[11px] font-medium shrink-0 ' + (duplicate || nodes.length < 2 ? 'text-rose-600' : 'text-emerald-600');
+        }
+
+        let proxyGroupsState = [];
+
+        function addProxyGroup() {
+            proxyGroupsState.push({ name: '', type: 'select', proxies: '' });
+            renderProxyGroups();
+            updateLink();
+            const inputs = document.querySelectorAll('#proxyGroupsList input');
+            const last = inputs[inputs.length - 2];
+            if (last) last.focus();
+        }
+
+        function updateProxyGroupField(index, field, value) {
+            if (!proxyGroupsState[index]) return;
+            proxyGroupsState[index][field] = value;
+            renderProxyGroupsStatus();
+            updateLink();
+        }
+
+        function removeProxyGroup(index) {
+            proxyGroupsState.splice(index, 1);
+            renderProxyGroups();
+            updateLink();
+        }
+
+        function getProxyGroupsPayload() {
+            return proxyGroupsState.map(function(group) {
+                const members = String(group.proxies || '').split(',').map(function(name) { return name.trim(); }).filter(Boolean);
+                return {
+                    name: String(group.name || '').trim(),
+                    type: group.type === 'url-test' ? 'url-test' : 'select',
+                    proxies: members
+                };
+            }).filter(function(group) { return group.name && group.proxies.length > 0; });
+        }
+
+        function renderProxyGroupsStatus() {
+            const empty = document.getElementById('proxyGroupsEmpty');
+            if (!empty) return;
+            const configured = getProxyGroupsPayload().length;
+            empty.classList.toggle('hidden', proxyGroupsState.length > 0);
+            if (configured > 0) {
+                empty.innerText = configured + ' 个分组已加入订阅链接';
+            } else if (proxyGroupsState.length > 0) {
+                empty.innerText = '请填写分组名称，并至少添加一个节点成员。';
+            } else {
+                empty.innerText = '暂未创建分组。分组名称和节点名称需要与最终订阅中的名称一致。';
+            }
+        }
+
+        function renderProxyGroups() {
+            const list = document.getElementById('proxyGroupsList');
+            if (!list) return;
+            list.innerHTML = proxyGroupsState.map(function(group, index) {
+                return '<div class="grid grid-cols-1 sm:grid-cols-[1.1fr_7rem_2fr_auto] gap-2 items-center rounded-lg border border-violet-100 bg-white p-2.5">' +
+                    '<input class="form-input !py-1.5 !px-2.5 text-xs" value="' + escHtml(group.name) + '" placeholder="分组名称" oninput="updateProxyGroupField(' + index + ',&quot;name&quot;,this.value)">' +
+                    '<select class="form-select !py-1.5 !px-2.5 text-xs" onchange="updateProxyGroupField(' + index + ',&quot;type&quot;,this.value)">' +
+                        '<option value="select" ' + (group.type === 'select' ? 'selected' : '') + '>手动选择</option>' +
+                        '<option value="url-test" ' + (group.type === 'url-test' ? 'selected' : '') + '>自动测速</option>' +
+                    '</select>' +
+                    '<input class="form-input !py-1.5 !px-2.5 text-xs font-mono" value="' + escHtml(group.proxies) + '" placeholder="节点A, 节点B, 节点C" oninput="updateProxyGroupField(' + index + ',&quot;proxies&quot;,this.value)">' +
+                    '<button type="button" class="text-slate-400 hover:text-rose-600 p-1.5" title="删除分组" onclick="removeProxyGroup(' + index + ')"><i class="fa-solid fa-trash-can text-xs"></i></button>' +
+                    '</div>';
+            }).join('');
+            renderProxyGroupsStatus();
         }
 
         function syncBaseCheckboxesFromOrder() {
@@ -3637,6 +3723,7 @@ async function renderUI(request, env, ctx) {
             const externalController = externalControllerInput.value.trim();
             const externalUi = externalUiInput.value.trim();
             const proxyChain = getProxyChainNodes();
+            const proxyGroups = getProxyGroupsPayload();
 
             if (lang) params.append('lang', lang);
             if (ua) params.append('ua', ua);
@@ -3646,6 +3733,7 @@ async function renderUI(request, env, ctx) {
             if (externalController) params.append('external_controller', externalController);
             if (externalUi) params.append('external_ui_download_url', externalUi);
             if (proxyChain.length >= 2 && target !== 'xray') params.append('proxy_chain', proxyChain.join(','));
+            if (proxyGroups.length > 0 && target !== 'xray') params.append('proxy_groups', JSON.stringify(proxyGroups));
 
             const finalUrl = baseUrl + '?' + params.toString();
             document.getElementById('finalLink').value = finalUrl;
@@ -3921,6 +4009,7 @@ async function renderUI(request, env, ctx) {
         loadCustomRulesFromStorage();
         setTarget('auto');
         updateProxyChainPreview();
+        renderProxyGroups();
         toggleBaseRuleMode('preset');
     </script>
 </body>
