@@ -171,6 +171,80 @@ const __handler = {
             }
         }
 
+        if (action === 'nodes') {
+            if (!isAdmin) {
+                return jsonResponse({ ok: false, error: '仅管理员可同步节点列表' }, 403);
+            }
+            try {
+                let rawInput = '';
+                let filterOptions = getFilterOptionsFromParams(url.searchParams, env);
+
+                if (request.method === 'POST') {
+                    const ct = (request.headers.get('Content-Type') || '').toLowerCase();
+                    if (ct.includes('application/json')) {
+                        const body = await request.json();
+                        rawInput = typeof body.content === 'string' ? body.content : '';
+                        filterOptions = {
+                            clean: body.clean !== undefined ? parseBool(body.clean, true) : filterOptions.clean,
+                            exclude: typeof body.exclude === 'string' ? body.exclude.trim() : filterOptions.exclude,
+                            include: typeof body.include === 'string' ? body.include.trim() : filterOptions.include,
+                            rename: typeof body.rename === 'string' ? body.rename.trim() : filterOptions.rename
+                        };
+                    } else {
+                        rawInput = await request.text();
+                    }
+                } else if (env.KV) {
+                    rawInput = (await env.KV.get('LINK.txt')) || '';
+                }
+
+                const { inlineNodes, subEntries } = parseSourceEntries(rawInput, env.LINKSUB || '');
+                const rawItems = [];
+                for (const line of inlineNodes) {
+                    rawItems.push({ uri: line, sourceAlias: '手动节点' });
+                }
+                if (subEntries.length > 0) {
+                    const subResults = await mapWithConcurrency(subEntries, 5, fetchSingleSubscription);
+                    for (const r of subResults) {
+                        if (!r.ok || r.rawLines.length === 0) continue;
+                        for (const line of r.rawLines) {
+                            rawItems.push({ uri: line, sourceAlias: r.alias });
+                        }
+                    }
+                }
+
+                const processed = processNodeItems(rawItems, filterOptions);
+                const seenNames = new Set();
+                const nodes = [];
+                for (const uri of processed.nodes) {
+                    const scheme = detectNodeScheme(uri);
+                    if (!scheme) continue;
+                    const parsed = extractNodeName(uri, scheme);
+                    let name = (parsed.name || '').trim() || `${scheme.toUpperCase()}-Node`;
+                    // Match sublink-worker's addProxyWithDedup suffixing when duplicate names remain un-renamed.
+                    if (seenNames.has(name)) {
+                        let suffix = 2;
+                        while (seenNames.has(`${name} ${suffix}`)) suffix += 1;
+                        name = `${name} ${suffix}`;
+                    }
+                    seenNames.add(name);
+                    nodes.push({
+                        name,
+                        protocol: normalizeProtocolLabel(scheme)
+                    });
+                }
+
+                return jsonResponse({
+                    ok: true,
+                    count: nodes.length,
+                    rawCount: processed.rawCount,
+                    filteredCount: processed.filteredCount,
+                    nodes
+                }, 200);
+            } catch (err) {
+                return jsonResponse({ ok: false, error: `同步节点列表失败: ${err && err.message ? err.message : String(err)}` }, 500);
+            }
+        }
+
         // -------------------------------------------------------------
         // 3. 管理面板与节点保存 (浏览器访问 UI)
         // -------------------------------------------------------------
@@ -1487,42 +1561,69 @@ async function renderUI(request, env, ctx) {
                         </p>
                     </div>
 
-                    <!-- 代理链路 -->
-                    <div id="proxyChainBox" class="rounded-xl border border-cyan-200 bg-cyan-50/60 p-4 space-y-3">
-                        <div class="flex items-start justify-between gap-3">
+                    <!-- 自定义节点分组（自由控制分组列表、成员、系统组覆写/禁用与排序） -->
+                    <div id="proxyGroupsBox" class="rounded-xl border border-violet-200 bg-violet-50/50 p-4 space-y-3">
+                        <div class="flex flex-wrap items-start justify-between gap-2">
                             <div>
                                 <p class="text-sm font-semibold text-slate-800 flex items-center gap-2">
-                                    <i class="fa-solid fa-route text-cyan-600"></i>代理链路
-                                    <span class="text-[10px] font-medium px-2 py-0.5 rounded-full bg-cyan-100 text-cyan-700">可选</span>
+                                    <i class="fa-solid fa-layer-group text-violet-600"></i>节点分组管理
+                                    <span id="proxyGroupsStatus" class="text-[10px] font-medium px-2 py-0.5 rounded-full bg-violet-100 text-violet-700">默认系统分组</span>
                                 </p>
-                                <p class="text-[11px] text-slate-500 mt-1">让出口节点通过入口节点连接，按实际流量顺序填写节点名称。</p>
+                                <p class="text-[11px] text-slate-500 mt-1">自由设置有哪些节点分组、每个分组包含哪些节点/子分组，并可覆写、禁用或重排系统默认分组。</p>
                             </div>
-                            <span id="proxyChainStatus" class="text-[11px] font-medium text-slate-400 shrink-0">未启用</span>
+                            <div class="flex flex-wrap items-center gap-1.5 shrink-0">
+                                <button type="button" id="syncNodesBtn" onclick="syncAvailableNodes()" class="${ctx.isAdmin ? '' : 'hidden'} text-[11px] px-2.5 py-1.5 rounded-lg bg-white border border-indigo-200 text-indigo-700 hover:bg-indigo-50 transition font-medium">
+                                    <i class="fa-solid fa-rotate mr-1"></i><span id="syncNodesBtnText">同步节点列表</span>
+                                </button>
+                                <button type="button" onclick="addProxyGroup()" class="text-[11px] px-2.5 py-1.5 rounded-lg bg-violet-600 hover:bg-violet-700 text-white transition font-medium">
+                                    <i class="fa-solid fa-plus mr-1"></i>添加分组
+                                </button>
+                                <button type="button" onclick="resetProxyGroupsConfig()" class="text-[11px] px-2 py-1.5 rounded-lg bg-white border border-slate-200 text-slate-500 hover:text-rose-600 hover:border-rose-200 transition" title="清空自定义分组配置">
+                                    <i class="fa-solid fa-rotate-left"></i>
+                                </button>
+                            </div>
                         </div>
-                        <div class="flex items-center gap-2">
-                            <span class="text-[11px] font-semibold text-cyan-700 shrink-0">流量方向</span>
-                            <span id="proxyChainPreview" class="text-[11px] font-mono text-slate-500 truncate">入口 → 中继 → 出口</span>
+
+                        <div class="flex flex-wrap items-center justify-between gap-2 bg-white/90 border border-violet-100 rounded-lg px-3 py-2">
+                            <div class="flex items-center gap-1 bg-slate-100 p-0.5 rounded-lg">
+                                <button type="button" id="pg-mode-merge" onclick="setProxyGroupsMode('merge')" class="px-2.5 py-1 rounded-md text-[11px] font-medium bg-white text-violet-700 shadow-sm transition">增量定制 (保留系统组)</button>
+                                <button type="button" id="pg-mode-replace" onclick="setProxyGroupsMode('replace')" class="px-2.5 py-1 rounded-md text-[11px] font-medium text-slate-500 hover:text-slate-700 transition">严格模式 (仅我的分组)</button>
+                            </div>
+                            <span id="syncedNodesBanner" class="text-[11px] text-slate-500">未同步节点（点击「同步节点列表」可勾选真实节点）</span>
                         </div>
-                        <input id="proxyChainInput" type="text" class="form-input bg-white text-xs font-mono" placeholder="Entry, Relay, Exit" oninput="updateProxyChainPreview(); updateLink()">
-                        <p id="proxyChainHint" class="text-[11px] text-slate-500">示例：<code class="bg-white border border-cyan-100 px-1 rounded">香港入口, 日本中继, 美国出口</code>。节点名称必须与清洗后的最终名称一致。</p>
+
+                        <div id="systemGroupsPanel" class="rounded-lg border border-violet-100 bg-white/80 p-2.5 space-y-2">
+                            <div class="flex items-center justify-between">
+                                <span class="text-[11px] font-semibold text-slate-600"><i class="fa-solid fa-sliders text-violet-500 mr-1"></i>系统默认分组快捷管理（点击覆写成员或禁用隐藏）</span>
+                                <span id="disabledGroupsCount" class="text-[10px] text-slate-400"></span>
+                            </div>
+                            <div id="systemGroupsChips" class="flex flex-wrap gap-1.5"></div>
+                        </div>
+
+                        <div id="proxyGroupsValidationBox" class="hidden text-[11px] rounded-lg px-3 py-2 border"></div>
+                        <div id="proxyGroupsList" class="space-y-2.5"></div>
+                        <p id="proxyGroupsEmpty" class="text-[11px] text-slate-400 border border-dashed border-violet-200 rounded-lg px-3 py-2">暂未创建自定义分组。可点击上方「添加分组」，或在系统默认分组中点击「覆写」进行调整。</p>
+                        <p id="proxyGroupsHint" class="text-[11px] text-slate-500">提示：自定义分组支持互相引用，且可被下方链式代理作为入口/中继/出口使用；Sing-Box 中 <code class="bg-white border border-violet-100 px-1 rounded">fallback</code> 会自动映射为 <code class="bg-white border border-violet-100 px-1 rounded">urltest</code>。</p>
                     </div>
 
-                    <!-- 自定义节点分组 -->
-                    <div id="proxyGroupsBox" class="rounded-xl border border-violet-200 bg-violet-50/50 p-4 space-y-3">
-                        <div class="flex items-start justify-between gap-3">
+                    <!-- 链式代理链路（多链路 + 支持节点与分组混编 + 联合防环预检） -->
+                    <div id="proxyChainBox" class="rounded-xl border border-cyan-200 bg-cyan-50/60 p-4 space-y-3">
+                        <div class="flex flex-wrap items-start justify-between gap-2">
                             <div>
                                 <p class="text-sm font-semibold text-slate-800 flex items-center gap-2">
-                                    <i class="fa-solid fa-layer-group text-violet-600"></i>自定义节点分组
-                                    <span class="text-[10px] font-medium px-2 py-0.5 rounded-full bg-violet-100 text-violet-700">可选</span>
+                                    <i class="fa-solid fa-route text-cyan-600"></i>链式代理链路
+                                    <span id="proxyChainStatus" class="text-[10px] font-medium px-2 py-0.5 rounded-full bg-slate-100 text-slate-500">未启用</span>
                                 </p>
-                                <p class="text-[11px] text-slate-500 mt-1">按节点名称创建自己的选择组或测速组，成员用逗号分隔。</p>
+                                <p class="text-[11px] text-slate-500 mt-1">按实际流量方向编排 <span class="font-mono">入口 → 中继 → 出口</span>，每一跳均可选「节点分组」或「具体节点」；组作为目标跳点时自动应用到组内全部节点。</p>
                             </div>
-                            <button type="button" onclick="addProxyGroup()" class="text-[11px] px-2.5 py-1.5 rounded-lg bg-white border border-violet-200 text-violet-700 hover:bg-violet-100 transition font-medium shrink-0">
-                                <i class="fa-solid fa-plus mr-1"></i>添加分组
+                            <button type="button" id="addProxyChainBtn" onclick="addProxyChain()" class="text-[11px] px-2.5 py-1.5 rounded-lg bg-cyan-600 hover:bg-cyan-700 text-white transition font-medium shrink-0">
+                                <i class="fa-solid fa-plus mr-1"></i>添加链路
                             </button>
                         </div>
-                        <div id="proxyGroupsList" class="space-y-2"></div>
-                        <p id="proxyGroupsEmpty" class="text-[11px] text-slate-400 border border-dashed border-violet-200 rounded-lg px-3 py-2">暂未创建分组。分组名称和节点名称需要与最终订阅中的名称一致。</p>
+                        <div id="proxyChainValidationBox" class="hidden text-[11px] rounded-lg px-3 py-2 border"></div>
+                        <div id="proxyChainsList" class="space-y-2.5"></div>
+                        <p id="proxyChainEmpty" class="text-[11px] text-slate-400 border border-dashed border-cyan-200 rounded-lg px-3 py-2">暂未配置链式代理。推荐先在上方建立「入口组」与「落地组」，再在此编排 <code class="bg-white border border-cyan-100 px-1 rounded">入口组 → 落地组</code>。</p>
+                        <p id="proxyChainHint" class="text-[11px] text-slate-500">自动适配 Sing-Box (<code class="bg-white border border-cyan-100 px-1 rounded">detour</code>)、Clash/Mihomo (<code class="bg-white border border-cyan-100 px-1 rounded">dialer-proxy</code>) 与 Surge (<code class="bg-white border border-cyan-100 px-1 rounded">underlying-proxy</code>)。</p>
                     </div>
 
                     <hr class="border-slate-100">
@@ -2012,6 +2113,8 @@ async function renderUI(request, env, ctx) {
     <script>
         const APP_CFG = ${appConfigJson};
         const CUSTOM_STORAGE_KEY = 'sublink_custom_rules_v2';
+        const PROXY_GROUPS_STORAGE_KEY = 'sublink_proxy_groups_v2';
+        const PROXY_CHAINS_STORAGE_KEY = 'sublink_proxy_chains_v2';
 
         let baseRuleMode = 'preset';
         let baseRulesOrder = ['Private', 'Location:CN', 'Non-China'];
@@ -2019,6 +2122,10 @@ async function renderUI(request, env, ctx) {
         let isQRVisible = false;
         let copyTimer = null;
         let customRulesState = [];
+        let syncedNodesState = [];
+        let syncedNodesLoading = false;
+        let proxyGroupsConfig = { mode: 'merge', defaultGroup: '', groups: [], disabled: [] };
+        let proxyChainsState = [];
         let nodeEditorView = 'visual';
         let sourceFilter = 'all';
         let sourceItems = [];
@@ -2266,104 +2373,1134 @@ async function renderUI(request, env, ctx) {
             document.getElementById('quickImportRow').classList.toggle('hidden', target !== 'auto');
             const chainBox = document.getElementById('proxyChainBox');
             const chainHint = document.getElementById('proxyChainHint');
-            const chainInput = document.getElementById('proxyChainInput');
-            const chainUnsupported = target === 'xray';
-            if (chainBox) chainBox.classList.toggle('opacity-60', chainUnsupported);
-            if (chainInput) chainInput.disabled = chainUnsupported;
-            if (chainHint && chainUnsupported) chainHint.innerHTML = '<i class="fa-solid fa-circle-info mr-1"></i>Xray 当前为原始订阅透传，不会应用代理链路。';
-            if (chainHint && !chainUnsupported) chainHint.innerHTML = '示例：<code class="bg-white border border-cyan-100 px-1 rounded">香港入口, 日本中继, 美国出口</code>。节点名称必须与清洗后的最终名称一致。';
+            const groupsBox = document.getElementById('proxyGroupsBox');
+            const groupsHint = document.getElementById('proxyGroupsHint');
+            const addChainBtn = document.getElementById('addProxyChainBtn');
+            const unsupported = target === 'xray';
+            if (chainBox) chainBox.classList.toggle('opacity-60', unsupported);
+            if (groupsBox) groupsBox.classList.toggle('opacity-60', unsupported);
+            if (addChainBtn) addChainBtn.disabled = unsupported;
+            if (chainHint && unsupported) chainHint.innerHTML = '<i class="fa-solid fa-circle-info mr-1"></i>Xray 当前为原始订阅透传，不会应用链式代理。';
+            if (chainHint && !unsupported) chainHint.innerHTML = '自动适配 Sing-Box (<code class="bg-white border border-cyan-100 px-1 rounded">detour</code>)、Clash/Mihomo (<code class="bg-white border border-cyan-100 px-1 rounded">dialer-proxy</code>) 与 Surge (<code class="bg-white border border-cyan-100 px-1 rounded">underlying-proxy</code>)。';
+            if (groupsHint && unsupported) groupsHint.innerHTML = '<i class="fa-solid fa-circle-info mr-1"></i>Xray 当前为原始订阅透传，不会应用节点分组配置。';
+            if (groupsHint && !unsupported) groupsHint.innerHTML = '提示：自定义分组支持互相引用，且可被下方链式代理作为入口/中继/出口使用；Sing-Box 中 <code class="bg-white border border-violet-100 px-1 rounded">fallback</code> 会自动映射为 <code class="bg-white border border-violet-100 px-1 rounded">urltest</code>。';
             updateLink();
         }
 
-        function getProxyChainNodes() {
-            const input = document.getElementById('proxyChainInput');
-            if (!input) return [];
-            return input.value.split(',').map(function(name) { return name.trim(); }).filter(Boolean);
+        const SYSTEM_GROUP_LABELS = {
+            'Node Select': '🚀 节点选择',
+            'Auto Select': '⚡ 自动选择',
+            'Fall Back': '🐟 漏网之鱼',
+            'Ad Block': '🛑 广告拦截',
+            'AI Services': '💬 AI 服务',
+            'Bilibili': '📺 哔哩哔哩',
+            'Youtube': '📹 油管视频',
+            'Google': '🔍 谷歌服务',
+            'Private': '🏠 私有网络',
+            'Location:CN': '🔒 国内服务',
+            'Telegram': '📲 电报消息',
+            'Github': '🐱 Github',
+            'Microsoft': 'Ⓜ️ 微软服务',
+            'Apple': '🍏 苹果服务',
+            'Social Media': '🌐 社交媒体',
+            'Streaming': '🎬 流媒体',
+            'Gaming': '🎮 游戏平台',
+            'Education': '📚 教育资源',
+            'Financial': '💰 金融服务',
+            'Cloud Services': '☁️ 云服务',
+            'Non-China': '🌐 非中国'
+        };
+
+        function normalizeUiGroupKey(name) {
+            return String(name || '').trim().replace(/\\s+/g, ' ');
         }
 
-        function updateProxyChainPreview() {
-            const nodes = getProxyChainNodes();
-            const preview = document.getElementById('proxyChainPreview');
-            const status = document.getElementById('proxyChainStatus');
-            if (!preview || !status) return;
-            if (nodes.length === 0) {
-                preview.innerText = '入口 → 中继 → 出口';
-                preview.className = 'text-[11px] font-mono text-slate-500 truncate';
-                status.innerText = '未启用';
-                status.className = 'text-[11px] font-medium text-slate-400 shrink-0';
-                return;
+        function createEmptyProxyGroup(overrides) {
+            const base = {
+                name: '',
+                type: 'select',
+                proxies: [],
+                filter: '',
+                exclude: '',
+                includeAll: false,
+                url: '',
+                interval: '',
+                tolerance: '',
+                showPicker: false,
+                showAdvanced: false,
+                pickerFilter: '',
+                pickerTab: 'all'
+            };
+            return Object.assign(base, overrides || {});
+        }
+
+        function saveProxyRoutingToStorage() {
+            try {
+                const groupsToSave = {
+                    mode: proxyGroupsConfig.mode === 'replace' ? 'replace' : 'merge',
+                    defaultGroup: String(proxyGroupsConfig.defaultGroup || '').trim(),
+                    disabled: Array.isArray(proxyGroupsConfig.disabled) ? proxyGroupsConfig.disabled : [],
+                    groups: (proxyGroupsConfig.groups || []).map(function(g) {
+                        return {
+                            name: g.name || '',
+                            type: g.type || 'select',
+                            proxies: Array.isArray(g.proxies) ? g.proxies : [],
+                            filter: g.filter || '',
+                            exclude: g.exclude || '',
+                            includeAll: Boolean(g.includeAll),
+                            url: g.url || '',
+                            interval: g.interval === '' ? '' : g.interval,
+                            tolerance: g.tolerance === '' ? '' : g.tolerance
+                        };
+                    })
+                };
+                localStorage.setItem(PROXY_GROUPS_STORAGE_KEY, JSON.stringify(groupsToSave));
+
+                const chainsToSave = (proxyChainsState || []).map(function(c) {
+                    return {
+                        name: c.name || '',
+                        enabled: c.enabled !== false,
+                        hops: Array.isArray(c.hops) ? c.hops : ['', '']
+                    };
+                });
+                localStorage.setItem(PROXY_CHAINS_STORAGE_KEY, JSON.stringify(chainsToSave));
+            } catch (e) {}
+        }
+
+        function loadProxyRoutingFromStorage() {
+            try {
+                const rawGroups = localStorage.getItem(PROXY_GROUPS_STORAGE_KEY);
+                if (rawGroups) {
+                    const parsed = JSON.parse(rawGroups);
+                    if (parsed && typeof parsed === 'object') {
+                        proxyGroupsConfig = {
+                            mode: parsed.mode === 'replace' ? 'replace' : 'merge',
+                            defaultGroup: typeof parsed.defaultGroup === 'string' ? parsed.defaultGroup : '',
+                            disabled: Array.isArray(parsed.disabled) ? parsed.disabled.filter(Boolean) : [],
+                            groups: Array.isArray(parsed.groups) ? parsed.groups.map(function(g) {
+                                return createEmptyProxyGroup({
+                                    name: String(g.name || ''),
+                                    type: (g.type === 'url-test' || g.type === 'fallback') ? g.type : 'select',
+                                    proxies: Array.isArray(g.proxies) ? g.proxies.map(function(p) { return String(p || '').trim(); }).filter(Boolean) : [],
+                                    filter: String(g.filter || ''),
+                                    exclude: String(g.exclude || ''),
+                                    includeAll: Boolean(g.includeAll),
+                                    url: String(g.url || ''),
+                                    interval: g.interval != null ? String(g.interval) : '',
+                                    tolerance: g.tolerance != null ? String(g.tolerance) : ''
+                                });
+                            }) : []
+                        };
+                    }
+                }
+            } catch (e) {}
+
+            try {
+                const rawChains = localStorage.getItem(PROXY_CHAINS_STORAGE_KEY);
+                if (rawChains) {
+                    const parsed = JSON.parse(rawChains);
+                    if (Array.isArray(parsed)) {
+                        proxyChainsState = parsed.map(function(c) {
+                            const hops = Array.isArray(c.hops) && c.hops.length >= 2 ? c.hops.map(function(h) { return String(h || ''); }) : ['', ''];
+                            return {
+                                name: String(c.name || ''),
+                                enabled: c.enabled !== false,
+                                hops: hops,
+                                openHopIndex: -1,
+                                hopQuery: ''
+                            };
+                        });
+                    }
+                }
+            } catch (e) {}
+        }
+
+        function getSystemGroupCandidates() {
+            const items = [
+                { key: 'Node Select', label: SYSTEM_GROUP_LABELS['Node Select'] },
+                { key: 'Auto Select', label: SYSTEM_GROUP_LABELS['Auto Select'] },
+                { key: 'Fall Back', label: SYSTEM_GROUP_LABELS['Fall Back'] }
+            ];
+            const baseRules = typeof getResolvedBaseRules === 'function' ? getResolvedBaseRules() : [];
+            baseRules.forEach(function(ruleName) {
+                items.push({
+                    key: ruleName,
+                    label: SYSTEM_GROUP_LABELS[ruleName] || ruleName
+                });
+            });
+            const activeCustom = typeof getActiveCustomRulesEntries === 'function' ? getActiveCustomRulesEntries() : [];
+            activeCustom.forEach(function(entry) {
+                const n = entry && entry.rule && entry.rule.name ? String(entry.rule.name).trim() : '';
+                if (n && !items.some(function(i) { return i.label === n || i.key === n; })) {
+                    items.push({ key: n, label: n });
+                }
+            });
+            return items;
+        }
+
+        function getEffectiveAvailableGroupNames() {
+            const names = [];
+            const seen = new Set();
+            const add = function(n) {
+                const t = String(n || '').trim();
+                if (!t || seen.has(t)) return;
+                seen.add(t);
+                names.push(t);
+            };
+            (proxyGroupsConfig.groups || []).forEach(function(g) { add(g.name); });
+            if (proxyGroupsConfig.mode !== 'replace') {
+                const disabledSet = new Set((proxyGroupsConfig.disabled || []).map(normalizeUiGroupKey));
+                getSystemGroupCandidates().forEach(function(item) {
+                    if (disabledSet.has(normalizeUiGroupKey(item.label)) || disabledSet.has(normalizeUiGroupKey(item.key))) return;
+                    add(item.label);
+                });
             }
-            const duplicate = new Set(nodes).size !== nodes.length;
-            preview.innerText = nodes.join('  →  ');
-            preview.className = 'text-[11px] font-mono truncate ' + (duplicate ? 'text-rose-600' : 'text-cyan-700');
-            status.innerText = duplicate ? '节点重复' : (nodes.length < 2 ? '至少需要 2 个节点' : nodes.length + ' 段链路');
-            status.className = 'text-[11px] font-medium shrink-0 ' + (duplicate || nodes.length < 2 ? 'text-rose-600' : 'text-emerald-600');
+            return names;
         }
 
-        let proxyGroupsState = [];
+        function compileClientRegex(pattern) {
+            const p = String(pattern || '').trim();
+            if (!p) return { regex: null, error: '' };
+            try {
+                return { regex: new RegExp(p, 'i'), error: '' };
+            } catch (err) {
+                return { regex: null, error: err && err.message ? err.message : '正则语法错误' };
+            }
+        }
 
-        function addProxyGroup() {
-            proxyGroupsState.push({ name: '', type: 'select', proxies: '' });
+        function getMatchedSyncedNodes(group) {
+            if (!group) return { matched: [], error: '' };
+            const filterRes = compileClientRegex(group.filter);
+            if (filterRes.error) return { matched: [], error: '包含正则无效: ' + filterRes.error };
+            const excludeRes = compileClientRegex(group.exclude);
+            if (excludeRes.error) return { matched: [], error: '排除正则无效: ' + excludeRes.error };
+            if (!group.includeAll && !filterRes.regex && !excludeRes.regex) {
+                return { matched: [], error: '' };
+            }
+            const matched = syncedNodesState.filter(function(node) {
+                if (filterRes.regex && !filterRes.regex.test(node.name)) return false;
+                if (excludeRes.regex && excludeRes.regex.test(node.name)) return false;
+                return true;
+            }).map(function(n) { return n.name; });
+            return { matched: matched, error: '' };
+        }
+
+        async function syncAvailableNodes() {
+            if (!APP_CFG.isAdmin || syncedNodesLoading) return;
+            syncedNodesLoading = true;
+            const btnText = document.getElementById('syncNodesBtnText');
+            const banner = document.getElementById('syncedNodesBanner');
+            if (btnText) btnText.innerText = '同步中...';
+            if (banner) banner.innerText = '正在拉取并清洗节点列表...';
+            try {
+                const rawEl = document.getElementById('nodeContent');
+                const payload = {
+                    content: rawEl ? rawEl.value : '',
+                    clean: document.getElementById('cleanCheck') ? document.getElementById('cleanCheck').checked : true,
+                    include: document.getElementById('includeInput') ? document.getElementById('includeInput').value.trim() : '',
+                    exclude: document.getElementById('excludeInput') ? document.getElementById('excludeInput').value.trim() : '',
+                    rename: typeof getActiveRenameValue === 'function' ? getActiveRenameValue() : ''
+                };
+                const res = await safeFetchJson(buildApiUrl('nodes'), {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify(payload)
+                });
+                if (!res.ok) {
+                    throw new Error(res.error || '同步节点列表失败');
+                }
+                syncedNodesState = Array.isArray(res.nodes) ? res.nodes : [];
+                if (banner) {
+                    banner.innerText = '已同步 ' + syncedNodesState.length + ' 个有效节点（已应用当前清洗与重命名规则）';
+                    banner.className = 'text-[11px] text-emerald-700 font-medium';
+                }
+                renderProxyGroups();
+                renderProxyChains();
+            } catch (err) {
+                if (banner) {
+                    banner.innerText = '同步失败：' + (err && err.message ? err.message : String(err));
+                    banner.className = 'text-[11px] text-rose-600';
+                }
+            } finally {
+                syncedNodesLoading = false;
+                if (btnText) btnText.innerText = syncedNodesState.length > 0 ? ('刷新节点 (' + syncedNodesState.length + ')') : '同步节点列表';
+            }
+        }
+
+        function setProxyGroupsMode(mode) {
+            proxyGroupsConfig.mode = mode === 'replace' ? 'replace' : 'merge';
+            if (proxyGroupsConfig.mode === 'replace' && proxyGroupsConfig.groups.length === 0) {
+                proxyGroupsConfig.groups.push(createEmptyProxyGroup({ name: '🚀 主选择', type: 'select', includeAll: true }));
+                proxyGroupsConfig.defaultGroup = '🚀 主选择';
+            }
+            saveProxyRoutingToStorage();
             renderProxyGroups();
+            renderProxyChains();
             updateLink();
-            const inputs = document.querySelectorAll('#proxyGroupsList input');
-            const last = inputs[inputs.length - 2];
-            if (last) last.focus();
         }
 
-        function updateProxyGroupField(index, field, value) {
-            if (!proxyGroupsState[index]) return;
-            proxyGroupsState[index][field] = value;
-            renderProxyGroupsStatus();
+        function resetProxyGroupsConfig() {
+            proxyGroupsConfig = { mode: 'merge', defaultGroup: '', groups: [], disabled: [] };
+            saveProxyRoutingToStorage();
+            renderProxyGroups();
+            renderProxyChains();
+            updateLink();
+        }
+
+        function addProxyGroup(preset) {
+            proxyGroupsConfig.groups.push(createEmptyProxyGroup(preset));
+            saveProxyRoutingToStorage();
+            renderProxyGroups();
+            renderProxyChains();
+            updateLink();
+        }
+
+        function overrideSystemGroup(index) {
+            const candidates = getSystemGroupCandidates();
+            const item = candidates[index];
+            if (!item) return;
+            const normLabel = normalizeUiGroupKey(item.label);
+            const normKey = normalizeUiGroupKey(item.key);
+            proxyGroupsConfig.disabled = (proxyGroupsConfig.disabled || []).filter(function(d) {
+                const nd = normalizeUiGroupKey(d);
+                return nd !== normLabel && nd !== normKey;
+            });
+            const exists = proxyGroupsConfig.groups.some(function(g) {
+                const ng = normalizeUiGroupKey(g.name);
+                return ng === normLabel || ng === normKey;
+            });
+            if (!exists) {
+                proxyGroupsConfig.groups.push(createEmptyProxyGroup({
+                    name: item.label,
+                    type: item.key === 'Auto Select' ? 'url-test' : 'select',
+                    showPicker: true
+                }));
+            }
+            saveProxyRoutingToStorage();
+            renderProxyGroups();
+            renderProxyChains();
+            updateLink();
+        }
+
+        function toggleSystemGroupDisabled(index) {
+            const candidates = getSystemGroupCandidates();
+            const item = candidates[index];
+            if (!item) return;
+            const normLabel = normalizeUiGroupKey(item.label);
+            const normKey = normalizeUiGroupKey(item.key);
+            const list = proxyGroupsConfig.disabled || [];
+            const existsIdx = list.findIndex(function(d) {
+                const nd = normalizeUiGroupKey(d);
+                return nd === normLabel || nd === normKey;
+            });
+            if (existsIdx >= 0) {
+                list.splice(existsIdx, 1);
+            } else {
+                list.push(item.label);
+            }
+            proxyGroupsConfig.disabled = list;
+            saveProxyRoutingToStorage();
+            renderProxyGroups();
+            renderProxyChains();
+            updateLink();
+        }
+
+        function updateProxyGroupField(index, field, value, skipFullRender) {
+            const group = proxyGroupsConfig.groups[index];
+            if (!group) return;
+            const oldName = group.name;
+            group[field] = value;
+            if (field === 'name' && proxyGroupsConfig.defaultGroup === oldName) {
+                proxyGroupsConfig.defaultGroup = value;
+            }
+            saveProxyRoutingToStorage();
+            if (skipFullRender) {
+                renderProxyGroupsValidation();
+                renderProxyChains();
+                updateLink();
+            } else {
+                renderProxyGroups();
+                renderProxyChains();
+                updateLink();
+            }
+        }
+
+        function moveProxyGroup(index, delta) {
+            const target = index + delta;
+            if (target < 0 || target >= proxyGroupsConfig.groups.length) return;
+            const list = proxyGroupsConfig.groups;
+            const tmp = list[index];
+            list[index] = list[target];
+            list[target] = tmp;
+            saveProxyRoutingToStorage();
+            renderProxyGroups();
             updateLink();
         }
 
         function removeProxyGroup(index) {
-            proxyGroupsState.splice(index, 1);
+            const removed = proxyGroupsConfig.groups.splice(index, 1)[0];
+            if (removed && proxyGroupsConfig.defaultGroup === removed.name) {
+                proxyGroupsConfig.defaultGroup = proxyGroupsConfig.groups[0] ? proxyGroupsConfig.groups[0].name : '';
+            }
+            saveProxyRoutingToStorage();
+            renderProxyGroups();
+            renderProxyChains();
+            updateLink();
+        }
+
+        function setDefaultProxyGroup(index) {
+            const group = proxyGroupsConfig.groups[index];
+            if (!group || !group.name.trim()) return;
+            proxyGroupsConfig.defaultGroup = group.name.trim();
+            saveProxyRoutingToStorage();
             renderProxyGroups();
             updateLink();
         }
 
-        function getProxyGroupsPayload() {
-            return proxyGroupsState.map(function(group) {
-                const members = String(group.proxies || '').split(',').map(function(name) { return name.trim(); }).filter(Boolean);
-                return {
-                    name: String(group.name || '').trim(),
-                    type: group.type === 'url-test' ? 'url-test' : 'select',
-                    proxies: members
-                };
-            }).filter(function(group) { return group.name && group.proxies.length > 0; });
+        function toggleGroupSection(index, key) {
+            const group = proxyGroupsConfig.groups[index];
+            if (!group) return;
+            group[key] = !group[key];
+            renderProxyGroups();
         }
 
-        function renderProxyGroupsStatus() {
-            const empty = document.getElementById('proxyGroupsEmpty');
-            if (!empty) return;
-            const configured = getProxyGroupsPayload().length;
-            empty.classList.toggle('hidden', proxyGroupsState.length > 0);
-            if (configured > 0) {
-                empty.innerText = configured + ' 个分组已加入订阅链接';
-            } else if (proxyGroupsState.length > 0) {
-                empty.innerText = '请填写分组名称，并至少添加一个节点成员。';
+        function setGroupPickerTab(index, tab) {
+            const group = proxyGroupsConfig.groups[index];
+            if (!group) return;
+            group.pickerTab = tab;
+            renderProxyGroups();
+        }
+
+        function updateGroupPickerFilter(index, val) {
+            const group = proxyGroupsConfig.groups[index];
+            if (!group) return;
+            group.pickerFilter = val;
+            renderGroupPickerBody(index);
+        }
+
+        function toggleProxyGroupMember(index, memberName) {
+            const group = proxyGroupsConfig.groups[index];
+            if (!group) return;
+            const name = String(memberName || '').trim();
+            if (!name) return;
+            const pos = group.proxies.indexOf(name);
+            if (pos >= 0) {
+                group.proxies.splice(pos, 1);
             } else {
-                empty.innerText = '暂未创建分组。分组名称和节点名称需要与最终订阅中的名称一致。';
+                group.proxies.push(name);
+            }
+            saveProxyRoutingToStorage();
+            renderProxyGroups();
+            renderProxyChains();
+            updateLink();
+        }
+
+        function moveProxyGroupMember(groupIndex, memberIndex, delta) {
+            const group = proxyGroupsConfig.groups[groupIndex];
+            if (!group) return;
+            const target = memberIndex + delta;
+            if (target < 0 || target >= group.proxies.length) return;
+            const tmp = group.proxies[memberIndex];
+            group.proxies[memberIndex] = group.proxies[target];
+            group.proxies[target] = tmp;
+            saveProxyRoutingToStorage();
+            renderProxyGroups();
+            updateLink();
+        }
+
+        function removeProxyGroupMember(groupIndex, memberIndex) {
+            const group = proxyGroupsConfig.groups[groupIndex];
+            if (!group) return;
+            group.proxies.splice(memberIndex, 1);
+            saveProxyRoutingToStorage();
+            renderProxyGroups();
+            renderProxyChains();
+            updateLink();
+        }
+
+        function addManualMemberToGroup(index) {
+            const input = document.getElementById('pg-manual-input-' + index);
+            if (!input) return;
+            const parts = input.value.split(',').map(function(s) { return s.trim(); }).filter(Boolean);
+            if (parts.length === 0) return;
+            const group = proxyGroupsConfig.groups[index];
+            if (!group) return;
+            parts.forEach(function(item) {
+                if (group.proxies.indexOf(item) === -1) group.proxies.push(item);
+            });
+            input.value = '';
+            saveProxyRoutingToStorage();
+            renderProxyGroups();
+            renderProxyChains();
+            updateLink();
+        }
+
+        function selectAllFilteredMembersForGroup(index) {
+            const group = proxyGroupsConfig.groups[index];
+            if (!group) return;
+            const items = getGroupPickerCandidates(index);
+            items.forEach(function(item) {
+                if (group.proxies.indexOf(item.name) === -1) {
+                    group.proxies.push(item.name);
+                }
+            });
+            saveProxyRoutingToStorage();
+            renderProxyGroups();
+            renderProxyChains();
+            updateLink();
+        }
+
+        function getGroupPickerCandidates(groupIndex) {
+            const group = proxyGroupsConfig.groups[groupIndex];
+            if (!group) return [];
+            const selfName = normalizeUiGroupKey(group.name);
+            const q = String(group.pickerFilter || '').trim().toLowerCase();
+            const tab = group.pickerTab || 'all';
+            const list = [];
+            if (tab === 'all' || tab === 'group') {
+                getEffectiveAvailableGroupNames().forEach(function(gName) {
+                    if (normalizeUiGroupKey(gName) === selfName) return;
+                    list.push({ name: gName, kind: 'group', badge: '分组' });
+                });
+            }
+            if (tab === 'all' || tab === 'node') {
+                syncedNodesState.forEach(function(node) {
+                    list.push({ name: node.name, kind: 'node', badge: node.protocol || '节点' });
+                });
+            }
+            if (tab === 'all' || tab === 'policy') {
+                list.push({ name: 'DIRECT', kind: 'policy', badge: '直连' });
+                list.push({ name: 'REJECT', kind: 'policy', badge: '拒绝' });
+            }
+            if (!q) return list;
+            return list.filter(function(item) {
+                return item.name.toLowerCase().indexOf(q) >= 0 || item.badge.toLowerCase().indexOf(q) >= 0;
+            });
+        }
+
+        function renderGroupPickerBody(index) {
+            const container = document.getElementById('pg-picker-items-' + index);
+            const group = proxyGroupsConfig.groups[index];
+            if (!container || !group) return;
+            const candidates = getGroupPickerCandidates(index);
+            if (candidates.length === 0) {
+                container.innerHTML = '<span class="text-[11px] text-slate-400">没有匹配项（若尚未同步节点，可点击顶部「同步节点列表」或直接手动输入名称）</span>';
+                return;
+            }
+            container.innerHTML = candidates.map(function(item, cIdx) {
+                const selected = group.proxies.indexOf(item.name) >= 0;
+                const baseCls = item.kind === 'group'
+                    ? (selected ? 'bg-violet-600 text-white border-violet-600' : 'bg-violet-50 text-violet-700 border-violet-200 hover:bg-violet-100')
+                    : (item.kind === 'policy'
+                        ? (selected ? 'bg-slate-700 text-white border-slate-700' : 'bg-slate-100 text-slate-700 border-slate-200 hover:bg-slate-200')
+                        : (selected ? 'bg-cyan-600 text-white border-cyan-600' : 'bg-white text-slate-700 border-slate-200 hover:bg-cyan-50'));
+                return '<button type="button" data-gidx="' + index + '" data-member="' + escHtml(item.name) + '" onclick="toggleProxyGroupMember(Number(this.dataset.gidx), this.dataset.member)" class="text-[11px] px-2 py-1 rounded-md border transition flex items-center gap-1 ' + baseCls + '">' +
+                    (selected ? '<i class="fa-solid fa-check text-[9px]"></i>' : '') +
+                    '<span class="opacity-70 text-[9px]">[' + escHtml(item.badge) + ']</span>' +
+                    '<span class="max-w-[180px] truncate">' + escHtml(item.name) + '</span>' +
+                '</button>';
+            }).join('');
+        }
+
+        function buildProxyGroupsPayload() {
+            const mode = proxyGroupsConfig.mode === 'replace' ? 'replace' : 'merge';
+            const validGroups = (proxyGroupsConfig.groups || []).map(function(g) {
+                const name = String(g.name || '').trim();
+                const obj = {
+                    name: name,
+                    type: (g.type === 'url-test' || g.type === 'fallback') ? g.type : 'select'
+                };
+                if (Array.isArray(g.proxies) && g.proxies.length > 0) obj.proxies = g.proxies.slice();
+                if (g.includeAll) obj.includeAll = true;
+                if (String(g.filter || '').trim()) obj.filter = String(g.filter).trim();
+                if (String(g.exclude || '').trim()) obj.exclude = String(g.exclude).trim();
+                if (obj.type !== 'select') {
+                    if (String(g.url || '').trim()) obj.url = String(g.url).trim();
+                    if (g.interval !== '' && Number(g.interval) > 0) obj.interval = Math.round(Number(g.interval));
+                    if (g.tolerance !== '' && Number(g.tolerance) >= 0) obj.tolerance = Math.round(Number(g.tolerance));
+                }
+                return obj;
+            }).filter(function(g) {
+                return g.name && ((g.proxies && g.proxies.length > 0) || g.includeAll || g.filter || g.exclude);
+            });
+
+            const disabled = mode === 'merge' ? (proxyGroupsConfig.disabled || []).filter(Boolean) : [];
+            if (mode === 'merge' && validGroups.length === 0 && disabled.length === 0) {
+                return null;
+            }
+            const payload = { mode: mode, groups: validGroups };
+            if (disabled.length > 0) payload.disabled = disabled;
+            if (validGroups.length > 0) {
+                payload.order = validGroups.map(function(g) { return g.name; });
+            }
+            if (mode === 'replace' && String(proxyGroupsConfig.defaultGroup || '').trim()) {
+                payload.defaultGroup = String(proxyGroupsConfig.defaultGroup).trim();
+            }
+            return payload;
+        }
+
+        function validateProxyGroupsClient() {
+            const errors = [];
+            const seen = new Set();
+            const groupMap = new Map();
+            (proxyGroupsConfig.groups || []).forEach(function(g, idx) {
+                const name = String(g.name || '').trim();
+                if (!name) {
+                    errors.push('第 ' + (idx + 1) + ' 个分组未填写名称');
+                    return;
+                }
+                const norm = normalizeUiGroupKey(name);
+                if (seen.has(norm)) errors.push('存在重复的分组名称：' + name);
+                seen.add(norm);
+                const filterCheck = compileClientRegex(g.filter);
+                if (filterCheck.error) errors.push('分组「' + name + '」包含正则错误：' + filterCheck.error);
+                const excludeCheck = compileClientRegex(g.exclude);
+                if (excludeCheck.error) errors.push('分组「' + name + '」排除正则错误：' + excludeCheck.error);
+                const hasDynamic = Boolean(g.includeAll || String(g.filter || '').trim() || String(g.exclude || '').trim());
+                if ((!g.proxies || g.proxies.length === 0) && !hasDynamic) {
+                    errors.push('分组「' + name + '」至少需要选择成员或配置正则筛选');
+                }
+                groupMap.set(name, g.proxies || []);
+            });
+            if (proxyGroupsConfig.mode === 'replace' && proxyGroupsConfig.groups.length === 0) {
+                errors.push('严格模式至少需要定义 1 个分组');
+            }
+            // Detect group-to-group cycles locally before generating URL.
+            const visiting = new Set();
+            const visited = new Set();
+            const stack = [];
+            const dfs = function(node) {
+                if (visiting.has(node)) {
+                    const start = stack.indexOf(node);
+                    errors.push('分组存在循环引用：' + stack.slice(start).concat(node).join(' → '));
+                    return;
+                }
+                if (visited.has(node)) return;
+                visiting.add(node);
+                stack.push(node);
+                (groupMap.get(node) || []).forEach(function(m) {
+                    if (groupMap.has(m)) dfs(m);
+                });
+                stack.pop();
+                visiting.delete(node);
+                visited.add(node);
+            };
+            groupMap.forEach(function(_, k) { dfs(k); });
+            return errors;
+        }
+
+        function renderProxyGroupsValidation() {
+            const box = document.getElementById('proxyGroupsValidationBox');
+            const badge = document.getElementById('proxyGroupsStatus');
+            const empty = document.getElementById('proxyGroupsEmpty');
+            const payload = buildProxyGroupsPayload();
+            const errors = validateProxyGroupsClient();
+
+            if (empty) empty.classList.toggle('hidden', proxyGroupsConfig.groups.length > 0);
+            if (box) {
+                if (errors.length > 0) {
+                    box.className = 'text-[11px] rounded-lg px-3 py-2 border bg-rose-50 border-rose-200 text-rose-700';
+                    box.innerHTML = '<i class="fa-solid fa-triangle-exclamation mr-1"></i>' + escHtml(errors[0]);
+                } else {
+                    box.className = 'hidden text-[11px] rounded-lg px-3 py-2 border';
+                    box.innerHTML = '';
+                }
+            }
+            if (badge) {
+                if (errors.length > 0) {
+                    badge.innerText = '配置待修正';
+                    badge.className = 'text-[10px] font-medium px-2 py-0.5 rounded-full bg-rose-100 text-rose-700';
+                } else if (!payload) {
+                    badge.innerText = '默认系统分组';
+                    badge.className = 'text-[10px] font-medium px-2 py-0.5 rounded-full bg-violet-100 text-violet-700';
+                } else {
+                    const parts = [];
+                    if (payload.mode === 'replace') parts.push('严格模式');
+                    if (payload.groups.length > 0) parts.push(payload.groups.length + ' 个分组');
+                    if (payload.disabled && payload.disabled.length > 0) parts.push('禁用 ' + payload.disabled.length + ' 项');
+                    badge.innerText = parts.join(' · ');
+                    badge.className = 'text-[10px] font-medium px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-700';
+                }
             }
         }
 
+        function renderSystemGroupShortcuts() {
+            const panel = document.getElementById('systemGroupsPanel');
+            const chips = document.getElementById('systemGroupsChips');
+            const countEl = document.getElementById('disabledGroupsCount');
+            if (!panel || !chips) return;
+            const isReplace = proxyGroupsConfig.mode === 'replace';
+            panel.classList.toggle('hidden', isReplace);
+            if (isReplace) return;
+
+            const candidates = getSystemGroupCandidates();
+            const disabledSet = new Set((proxyGroupsConfig.disabled || []).map(normalizeUiGroupKey));
+            const overriddenSet = new Set((proxyGroupsConfig.groups || []).map(function(g) { return normalizeUiGroupKey(g.name); }));
+            if (countEl) {
+                countEl.innerText = disabledSet.size > 0 ? ('已禁用 ' + disabledSet.size + ' 项') : '全部启用';
+            }
+            chips.innerHTML = candidates.map(function(item, idx) {
+                const normL = normalizeUiGroupKey(item.label);
+                const normK = normalizeUiGroupKey(item.key);
+                const isDisabled = disabledSet.has(normL) || disabledSet.has(normK);
+                const isOverridden = overriddenSet.has(normL) || overriddenSet.has(normK);
+                const cls = isDisabled
+                    ? 'bg-slate-100 border-slate-200 text-slate-400 line-through'
+                    : (isOverridden ? 'bg-violet-100 border-violet-300 text-violet-800 font-medium' : 'bg-slate-50 border-slate-200 text-slate-700');
+                return '<div class="inline-flex items-center gap-1 text-[11px] px-2 py-1 rounded-lg border ' + cls + '">' +
+                    '<span>' + escHtml(item.label) + '</span>' +
+                    '<button type="button" onclick="overrideSystemGroup(' + idx + ')" class="text-[10px] px-1 py-0.5 rounded bg-white/90 text-violet-700 hover:bg-violet-200 transition no-underline" title="覆写此系统组的成员与类型">覆写</button>' +
+                    '<button type="button" onclick="toggleSystemGroupDisabled(' + idx + ')" class="text-[10px] px-1 py-0.5 rounded bg-white/90 ' + (isDisabled ? 'text-emerald-600 hover:bg-emerald-100' : 'text-slate-500 hover:text-rose-600 hover:bg-rose-50') + ' transition" title="' + (isDisabled ? '恢复此系统组' : '禁用隐藏此系统组') + '">' + (isDisabled ? '恢复' : '禁用') + '</button>' +
+                '</div>';
+            }).join('');
+        }
+
         function renderProxyGroups() {
+            const isReplace = proxyGroupsConfig.mode === 'replace';
+            const btnMerge = document.getElementById('pg-mode-merge');
+            const btnReplace = document.getElementById('pg-mode-replace');
+            if (btnMerge) btnMerge.className = 'px-2.5 py-1 rounded-md text-[11px] font-medium transition ' + (!isReplace ? 'bg-white text-violet-700 shadow-sm' : 'text-slate-500 hover:text-slate-700');
+            if (btnReplace) btnReplace.className = 'px-2.5 py-1 rounded-md text-[11px] font-medium transition ' + (isReplace ? 'bg-white text-violet-700 shadow-sm' : 'text-slate-500 hover:text-slate-700');
+
+            renderSystemGroupShortcuts();
+
             const list = document.getElementById('proxyGroupsList');
             if (!list) return;
-            list.innerHTML = proxyGroupsState.map(function(group, index) {
-                return '<div class="grid grid-cols-1 sm:grid-cols-[1.1fr_7rem_2fr_auto] gap-2 items-center rounded-lg border border-violet-100 bg-white p-2.5">' +
-                    '<input class="form-input !py-1.5 !px-2.5 text-xs" value="' + escHtml(group.name) + '" placeholder="分组名称" oninput="updateProxyGroupField(' + index + ',&quot;name&quot;,this.value)">' +
-                    '<select class="form-select !py-1.5 !px-2.5 text-xs" onchange="updateProxyGroupField(' + index + ',&quot;type&quot;,this.value)">' +
-                        '<option value="select" ' + (group.type === 'select' ? 'selected' : '') + '>手动选择</option>' +
-                        '<option value="url-test" ' + (group.type === 'url-test' ? 'selected' : '') + '>自动测速</option>' +
-                    '</select>' +
-                    '<input class="form-input !py-1.5 !px-2.5 text-xs font-mono" value="' + escHtml(group.proxies) + '" placeholder="节点A, 节点B, 节点C" oninput="updateProxyGroupField(' + index + ',&quot;proxies&quot;,this.value)">' +
-                    '<button type="button" class="text-slate-400 hover:text-rose-600 p-1.5" title="删除分组" onclick="removeProxyGroup(' + index + ')"><i class="fa-solid fa-trash-can text-xs"></i></button>' +
-                    '</div>';
+            const knownGroupSet = new Set(getEffectiveAvailableGroupNames().map(normalizeUiGroupKey));
+
+            list.innerHTML = proxyGroupsConfig.groups.map(function(group, idx) {
+                const isDefault = isReplace && proxyGroupsConfig.defaultGroup && group.name.trim() === proxyGroupsConfig.defaultGroup.trim();
+                const matchInfo = getMatchedSyncedNodes(group);
+                const memberChips = (group.proxies || []).map(function(m, mIdx) {
+                    const upper = m.toUpperCase();
+                    const isPolicy = upper === 'DIRECT' || upper === 'REJECT';
+                    const isGroup = !isPolicy && knownGroupSet.has(normalizeUiGroupKey(m));
+                    const chipCls = isGroup
+                        ? 'bg-violet-50 text-violet-700 border-violet-200'
+                        : (isPolicy ? 'bg-slate-100 text-slate-700 border-slate-200' : 'bg-cyan-50 text-cyan-800 border-cyan-200');
+                    const tagLabel = isGroup ? '组' : (isPolicy ? '策略' : '节点');
+                    return '<span class="inline-flex items-center gap-1 text-[11px] px-2 py-0.5 rounded-md border ' + chipCls + '">' +
+                        '<span class="text-[9px] opacity-70">' + tagLabel + '</span>' +
+                        '<span class="max-w-[160px] truncate font-mono">' + escHtml(m) + '</span>' +
+                        (mIdx > 0 ? '<button type="button" onclick="moveProxyGroupMember(' + idx + ',' + mIdx + ',-1)" class="opacity-60 hover:opacity-100" title="左移">‹</button>' : '') +
+                        (mIdx < group.proxies.length - 1 ? '<button type="button" onclick="moveProxyGroupMember(' + idx + ',' + mIdx + ',1)" class="opacity-60 hover:opacity-100" title="右移">›</button>' : '') +
+                        '<button type="button" onclick="removeProxyGroupMember(' + idx + ',' + mIdx + ')" class="opacity-60 hover:text-rose-600 hover:opacity-100" title="移除">×</button>' +
+                    '</span>';
+                }).join('');
+
+                const matchPreviewHtml = (group.includeAll || group.filter || group.exclude)
+                    ? (matchInfo.error
+                        ? '<p class="text-[11px] text-rose-600">' + escHtml(matchInfo.error) + '</p>'
+                        : (syncedNodesState.length > 0
+                            ? '<p class="text-[11px] text-emerald-700">实时命中 <b>' + matchInfo.matched.length + '</b> 个节点' + (matchInfo.matched.length > 0 ? '：' + escHtml(matchInfo.matched.slice(0, 6).join(', ')) + (matchInfo.matched.length > 6 ? ' ...' : '') : '') + '</p>'
+                            : '<p class="text-[11px] text-slate-400">已配置动态筛选（同步节点列表后可实时预览命中节点）</p>'))
+                    : '';
+
+                return '<div class="rounded-xl border border-violet-200/80 bg-white p-3 space-y-2.5 shadow-sm">' +
+                    '<div class="flex flex-wrap items-center gap-2">' +
+                        '<div class="flex items-center gap-0.5 shrink-0">' +
+                            '<button type="button" onclick="moveProxyGroup(' + idx + ',-1)" ' + (idx === 0 ? 'disabled' : '') + ' class="px-1.5 py-1 rounded text-xs text-slate-400 hover:text-slate-700 hover:bg-slate-100 disabled:opacity-30" title="上移">↑</button>' +
+                            '<button type="button" onclick="moveProxyGroup(' + idx + ',1)" ' + (idx === proxyGroupsConfig.groups.length - 1 ? 'disabled' : '') + ' class="px-1.5 py-1 rounded text-xs text-slate-400 hover:text-slate-700 hover:bg-slate-100 disabled:opacity-30" title="下移">↓</button>' +
+                        '</div>' +
+                        '<input class="form-input !py-1.5 !px-2.5 text-xs flex-1 min-w-[130px]" value="' + escHtml(group.name) + '" placeholder="分组名称（如 🇭🇰 香港入口）" oninput="updateProxyGroupField(' + idx + ',\\'name\\',this.value,true)">' +
+                        '<select class="form-select !py-1.5 !px-2.5 text-xs w-[7.5rem]" onchange="updateProxyGroupField(' + idx + ',\\'type\\',this.value,false)">' +
+                            '<option value="select" ' + (group.type === 'select' ? 'selected' : '') + '>手动选择</option>' +
+                            '<option value="url-test" ' + (group.type === 'url-test' ? 'selected' : '') + '>自动测速</option>' +
+                            '<option value="fallback" ' + (group.type === 'fallback' ? 'selected' : '') + '>故障转移</option>' +
+                        '</select>' +
+                        (isReplace ? '<button type="button" onclick="setDefaultProxyGroup(' + idx + ')" class="text-[11px] px-2 py-1 rounded-lg border transition ' + (isDefault ? 'bg-indigo-600 text-white border-indigo-600' : 'bg-white text-slate-600 border-slate-200 hover:border-indigo-300') + '">' + (isDefault ? '★ 默认出站' : '设为默认') + '</button>' : '') +
+                        '<button type="button" onclick="removeProxyGroup(' + idx + ')" class="text-slate-400 hover:text-rose-600 p-1.5" title="删除分组"><i class="fa-solid fa-trash-can text-xs"></i></button>' +
+                    '</div>' +
+
+                    '<div class="space-y-1.5">' +
+                        '<div class="flex flex-wrap gap-1.5 min-h-[26px] items-center">' +
+                            (memberChips || '<span class="text-[11px] text-slate-400">尚未选择精确成员（下方可勾选节点/分组，或使用正则筛选）</span>') +
+                        '</div>' +
+                        '<div class="flex flex-wrap items-center gap-1.5">' +
+                            '<input id="pg-manual-input-' + idx + '" type="text" class="form-input !py-1 !px-2 text-xs font-mono flex-1 min-w-[150px]" placeholder="输入节点/分组名，回车添加（支持逗号批量）" onkeydown="if(event.key===\\'Enter\\'){event.preventDefault();addManualMemberToGroup(' + idx + ');}">' +
+                            '<button type="button" onclick="addManualMemberToGroup(' + idx + ')" class="text-[11px] px-2 py-1 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-700 font-medium">添加</button>' +
+                            '<button type="button" onclick="toggleGroupSection(' + idx + ',\\'showPicker\\')" class="text-[11px] px-2.5 py-1 rounded-lg border transition font-medium ' + (group.showPicker ? 'bg-violet-600 text-white border-violet-600' : 'bg-violet-50 text-violet-700 border-violet-200 hover:bg-violet-100') + '"><i class="fa-solid fa-list-check mr-1"></i>勾选节点/分组</button>' +
+                            '<button type="button" onclick="toggleGroupSection(' + idx + ',\\'showAdvanced\\')" class="text-[11px] px-2.5 py-1 rounded-lg border transition ' + (group.showAdvanced || group.includeAll || group.filter || group.exclude ? 'bg-indigo-50 text-indigo-700 border-indigo-200' : 'bg-white text-slate-600 border-slate-200 hover:bg-slate-50') + '"><i class="fa-solid fa-filter mr-1"></i>筛选与测速</button>' +
+                        '</div>' +
+                    '</div>' +
+
+                    (group.showPicker ? (
+                        '<div class="rounded-lg border border-violet-100 bg-violet-50/40 p-2.5 space-y-2">' +
+                            '<div class="flex flex-wrap items-center gap-1.5">' +
+                                '<input type="text" class="form-input !py-1 !px-2 text-xs bg-white flex-1 min-w-[140px]" value="' + escHtml(group.pickerFilter || '') + '" placeholder="搜索节点或分组..." oninput="updateGroupPickerFilter(' + idx + ',this.value)">' +
+                                '<div class="flex bg-white border border-slate-200 rounded-lg p-0.5 text-[10px]">' +
+                                    '<button type="button" onclick="setGroupPickerTab(' + idx + ',\\'all\\')" class="px-2 py-0.5 rounded ' + ((group.pickerTab || 'all') === 'all' ? 'bg-violet-600 text-white' : 'text-slate-600') + '">全部</button>' +
+                                    '<button type="button" onclick="setGroupPickerTab(' + idx + ',\\'node\\')" class="px-2 py-0.5 rounded ' + (group.pickerTab === 'node' ? 'bg-violet-600 text-white' : 'text-slate-600') + '">节点</button>' +
+                                    '<button type="button" onclick="setGroupPickerTab(' + idx + ',\\'group\\')" class="px-2 py-0.5 rounded ' + (group.pickerTab === 'group' ? 'bg-violet-600 text-white' : 'text-slate-600') + '">分组</button>' +
+                                    '<button type="button" onclick="setGroupPickerTab(' + idx + ',\\'policy\\')" class="px-2 py-0.5 rounded ' + (group.pickerTab === 'policy' ? 'bg-violet-600 text-white' : 'text-slate-600') + '">策略</button>' +
+                                '</div>' +
+                                '<button type="button" onclick="selectAllFilteredMembersForGroup(' + idx + ')" class="text-[10px] px-2 py-1 rounded bg-white border border-violet-200 text-violet-700 hover:bg-violet-100">全选当前项</button>' +
+                            '</div>' +
+                            '<div id="pg-picker-items-' + idx + '" class="flex flex-wrap gap-1.5 max-h-[160px] overflow-y-auto pr-1"></div>' +
+                        '</div>'
+                    ) : '') +
+
+                    (group.showAdvanced ? (
+                        '<div class="rounded-lg border border-slate-200 bg-slate-50/70 p-2.5 space-y-2">' +
+                            '<label class="inline-flex items-center gap-1.5 text-xs text-slate-700 cursor-pointer">' +
+                                '<input type="checkbox" class="accent-violet-600" ' + (group.includeAll ? 'checked' : '') + ' onchange="updateProxyGroupField(' + idx + ',\\'includeAll\\',this.checked,false)">' +
+                                '<span>包含全部有效节点（可配合下方排除正则使用）</span>' +
+                            '</label>' +
+                            '<div class="grid grid-cols-1 sm:grid-cols-2 gap-2">' +
+                                '<input class="form-input !py-1 !px-2 text-xs font-mono bg-white" value="' + escHtml(group.filter || '') + '" placeholder="包含正则 filter（如 HK|香港）" oninput="updateProxyGroupField(' + idx + ',\\'filter\\',this.value,true)">' +
+                                '<input class="form-input !py-1 !px-2 text-xs font-mono bg-white" value="' + escHtml(group.exclude || '') + '" placeholder="排除正则 exclude（如 过期|流量）" oninput="updateProxyGroupField(' + idx + ',\\'exclude\\',this.value,true)">' +
+                            '</div>' +
+                            (group.type !== 'select' ? (
+                                '<div class="grid grid-cols-1 sm:grid-cols-3 gap-2">' +
+                                    '<input class="form-input !py-1 !px-2 text-xs font-mono bg-white" value="' + escHtml(group.url || '') + '" placeholder="测速 URL (默认 generate_204)" oninput="updateProxyGroupField(' + idx + ',\\'url\\',this.value,true)">' +
+                                    '<input type="number" min="10" class="form-input !py-1 !px-2 text-xs font-mono bg-white" value="' + escHtml(group.interval || '') + '" placeholder="间隔秒数 (默认 300)" oninput="updateProxyGroupField(' + idx + ',\\'interval\\',this.value,true)">' +
+                                    '<input type="number" min="0" class="form-input !py-1 !px-2 text-xs font-mono bg-white" value="' + escHtml(group.tolerance || '') + '" placeholder="容差 ms (如 50)" oninput="updateProxyGroupField(' + idx + ',\\'tolerance\\',this.value,true)">' +
+                                '</div>'
+                            ) : '') +
+                            matchPreviewHtml +
+                        '</div>'
+                    ) : matchPreviewHtml) +
+                '</div>';
             }).join('');
-            renderProxyGroupsStatus();
+
+            proxyGroupsConfig.groups.forEach(function(group, idx) {
+                if (group.showPicker) renderGroupPickerBody(idx);
+            });
+            renderProxyGroupsValidation();
+        }
+
+        function addProxyChain() {
+            proxyChainsState.push({ name: '', enabled: true, hops: ['', ''], openHopIndex: -1, hopQuery: '' });
+            saveProxyRoutingToStorage();
+            renderProxyChains();
+            updateLink();
+        }
+
+        function removeProxyChain(index) {
+            proxyChainsState.splice(index, 1);
+            saveProxyRoutingToStorage();
+            renderProxyChains();
+            updateLink();
+        }
+
+        function updateProxyChainMeta(index, field, value) {
+            const chain = proxyChainsState[index];
+            if (!chain) return;
+            chain[field] = value;
+            saveProxyRoutingToStorage();
+            renderProxyChainsValidation();
+            updateLink();
+        }
+
+        function addHopToChain(index) {
+            const chain = proxyChainsState[index];
+            if (!chain) return;
+            chain.hops.push('');
+            saveProxyRoutingToStorage();
+            renderProxyChains();
+            updateLink();
+        }
+
+        function removeHopFromChain(chainIdx, hopIdx) {
+            const chain = proxyChainsState[chainIdx];
+            if (!chain || chain.hops.length <= 2) return;
+            chain.hops.splice(hopIdx, 1);
+            chain.openHopIndex = -1;
+            saveProxyRoutingToStorage();
+            renderProxyChains();
+            updateLink();
+        }
+
+        function moveHopInChain(chainIdx, hopIdx, delta) {
+            const chain = proxyChainsState[chainIdx];
+            if (!chain) return;
+            const target = hopIdx + delta;
+            if (target < 0 || target >= chain.hops.length) return;
+            const tmp = chain.hops[hopIdx];
+            chain.hops[hopIdx] = chain.hops[target];
+            chain.hops[target] = tmp;
+            saveProxyRoutingToStorage();
+            renderProxyChains();
+            updateLink();
+        }
+
+        function updateChainHopValue(chainIdx, hopIdx, value, closePicker) {
+            const chain = proxyChainsState[chainIdx];
+            if (!chain) return;
+            chain.hops[hopIdx] = value;
+            if (closePicker) {
+                chain.openHopIndex = -1;
+                chain.hopQuery = '';
+            }
+            saveProxyRoutingToStorage();
+            renderProxyChains();
+            updateLink();
+        }
+
+        function toggleChainHopPicker(chainIdx, hopIdx) {
+            const chain = proxyChainsState[chainIdx];
+            if (!chain) return;
+            chain.openHopIndex = chain.openHopIndex === hopIdx ? -1 : hopIdx;
+            chain.hopQuery = '';
+            renderProxyChains();
+        }
+
+        function updateChainHopQuery(chainIdx, query) {
+            const chain = proxyChainsState[chainIdx];
+            if (!chain) return;
+            chain.hopQuery = query;
+            renderChainHopPickerBody(chainIdx);
+        }
+
+        function renderChainHopPickerBody(chainIdx) {
+            const container = document.getElementById('chain-hop-options-' + chainIdx);
+            const chain = proxyChainsState[chainIdx];
+            if (!container || !chain || chain.openHopIndex < 0) return;
+            const q = String(chain.hopQuery || '').trim().toLowerCase();
+            const hopIdx = chain.openHopIndex;
+            const options = [];
+            getEffectiveAvailableGroupNames().forEach(function(g) {
+                options.push({ name: g, kind: 'group', badge: '分组' });
+            });
+            syncedNodesState.forEach(function(n) {
+                options.push({ name: n.name, kind: 'node', badge: n.protocol || '节点' });
+            });
+            const filtered = q ? options.filter(function(o) {
+                return o.name.toLowerCase().indexOf(q) >= 0 || o.badge.toLowerCase().indexOf(q) >= 0;
+            }) : options;
+
+            if (filtered.length === 0) {
+                container.innerHTML = '<span class="text-[11px] text-slate-400">无匹配节点或分组（可直接在上方跳点框手动输入名称）</span>';
+                return;
+            }
+            container.innerHTML = filtered.map(function(o) {
+                const cls = o.kind === 'group'
+                    ? 'bg-violet-50 text-violet-700 border-violet-200 hover:bg-violet-100'
+                    : 'bg-white text-slate-700 border-slate-200 hover:bg-cyan-50';
+                return '<button type="button" data-cidx="' + chainIdx + '" data-hidx="' + hopIdx + '" data-val="' + escHtml(o.name) + '" onclick="updateChainHopValue(Number(this.dataset.cidx), Number(this.dataset.hidx), this.dataset.val, true)" class="text-[11px] px-2 py-1 rounded-md border transition flex items-center gap-1 ' + cls + '">' +
+                    '<span class="text-[9px] opacity-70">[' + escHtml(o.badge) + ']</span>' +
+                    '<span class="max-w-[180px] truncate">' + escHtml(o.name) + '</span>' +
+                '</button>';
+            }).join('');
+        }
+
+        function buildProxyChainsPayload() {
+            return (proxyChainsState || []).filter(function(c) {
+                return c.enabled !== false;
+            }).map(function(c) {
+                const nodes = (c.hops || []).map(function(h) { return String(h || '').trim(); }).filter(Boolean);
+                const item = { nodes: nodes };
+                if (String(c.name || '').trim()) item.name = String(c.name).trim();
+                return item;
+            }).filter(function(item) {
+                return item.nodes.length >= 2;
+            });
+        }
+
+        function buildLocalGroupMembersMap() {
+            const map = new Map();
+            (proxyGroupsConfig.groups || []).forEach(function(g) {
+                const name = String(g.name || '').trim();
+                if (!name) return;
+                const matched = getMatchedSyncedNodes(g).matched || [];
+                const merged = [];
+                const seen = new Set();
+                (g.proxies || []).concat(matched).forEach(function(m) {
+                    if (!m || seen.has(m)) return;
+                    seen.add(m);
+                    merged.push(m);
+                });
+                map.set(name, merged);
+            });
+            return map;
+        }
+
+        function validateProxyChainsClient() {
+            const errors = [];
+            const reserved = new Set(['DIRECT', 'REJECT', 'BLOCK', 'DNS']);
+            const groupMembersMap = buildLocalGroupMembersMap();
+            const edges = new Map();
+
+            const expandLeaves = function(target, seen) {
+                seen = seen || new Set();
+                if (!groupMembersMap.has(target)) return [target];
+                if (seen.has(target)) return [];
+                seen.add(target);
+                const leaves = [];
+                (groupMembersMap.get(target) || []).forEach(function(m) {
+                    const upper = String(m || '').toUpperCase();
+                    if (upper === 'DIRECT' || upper === 'REJECT') return;
+                    if (groupMembersMap.has(m)) {
+                        expandLeaves(m, seen).forEach(function(x) { leaves.push(x); });
+                    } else {
+                        leaves.push(m);
+                    }
+                });
+                return Array.from(new Set(leaves));
+            };
+
+            (proxyChainsState || []).forEach(function(chain, idx) {
+                if (chain.enabled === false) return;
+                const label = String(chain.name || '').trim() || ('链路 #' + (idx + 1));
+                const hops = (chain.hops || []).map(function(h) { return String(h || '').trim(); }).filter(Boolean);
+                if (hops.length === 0) return;
+                if (hops.length < 2) {
+                    errors.push(label + ' 至少需要 2 个跳点');
+                    return;
+                }
+                if (new Set(hops).size !== hops.length) {
+                    errors.push(label + ' 包含重复跳点');
+                    return;
+                }
+                for (let i = 0; i < hops.length; i++) {
+                    if (reserved.has(hops[i].toUpperCase())) {
+                        errors.push(label + ' 不能使用保留策略 ' + hops[i]);
+                        return;
+                    }
+                }
+                for (let i = 1; i < hops.length; i++) {
+                    const upstream = hops[i - 1];
+                    const target = hops[i];
+                    const leaves = expandLeaves(target);
+                    leaves.forEach(function(leaf) {
+                        if (leaf === upstream) {
+                            errors.push(label + ' 存在循环：' + leaf + ' → ' + upstream);
+                        } else if (edges.has(leaf) && edges.get(leaf) !== upstream) {
+                            errors.push('节点「' + leaf + '」被多条链路指定了不同的前置代理');
+                        } else {
+                            edges.set(leaf, upstream);
+                        }
+                    });
+                }
+            });
+
+            // Combined cycle detection across edges + group memberships.
+            const allNodes = new Set();
+            edges.forEach(function(v, k) { allNodes.add(k); allNodes.add(v); });
+            groupMembersMap.forEach(function(_, k) { allNodes.add(k); });
+            const visiting = new Set();
+            const visited = new Set();
+            const stack = [];
+            const visit = function(node) {
+                if (visiting.has(node)) {
+                    const start = stack.indexOf(node);
+                    errors.push('链路与分组存在循环依赖：' + stack.slice(start).concat(node).join(' → '));
+                    return;
+                }
+                if (visited.has(node)) return;
+                visiting.add(node);
+                stack.push(node);
+                const nexts = [];
+                if (edges.has(node)) nexts.push(edges.get(node));
+                if (groupMembersMap.has(node)) {
+                    groupMembersMap.get(node).forEach(function(m) {
+                        const upper = String(m || '').toUpperCase();
+                        if (upper !== 'DIRECT' && upper !== 'REJECT') nexts.push(m);
+                    });
+                }
+                nexts.forEach(visit);
+                stack.pop();
+                visiting.delete(node);
+                visited.add(node);
+            };
+            allNodes.forEach(visit);
+            return errors;
+        }
+
+        function renderProxyChainsValidation() {
+            const box = document.getElementById('proxyChainValidationBox');
+            const status = document.getElementById('proxyChainStatus');
+            const empty = document.getElementById('proxyChainEmpty');
+            const active = buildProxyChainsPayload();
+            const errors = validateProxyChainsClient();
+
+            if (empty) empty.classList.toggle('hidden', proxyChainsState.length > 0);
+            if (box) {
+                if (errors.length > 0) {
+                    box.className = 'text-[11px] rounded-lg px-3 py-2 border bg-rose-50 border-rose-200 text-rose-700';
+                    box.innerHTML = '<i class="fa-solid fa-triangle-exclamation mr-1"></i>' + escHtml(errors[0]);
+                } else {
+                    box.className = 'hidden text-[11px] rounded-lg px-3 py-2 border';
+                    box.innerHTML = '';
+                }
+            }
+            if (status) {
+                if (errors.length > 0) {
+                    status.innerText = '链路存在冲突';
+                    status.className = 'text-[10px] font-medium px-2 py-0.5 rounded-full bg-rose-100 text-rose-700';
+                } else if (active.length > 0) {
+                    status.innerText = active.length + ' 条链路生效';
+                    status.className = 'text-[10px] font-medium px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-700';
+                } else {
+                    status.innerText = '未启用';
+                    status.className = 'text-[10px] font-medium px-2 py-0.5 rounded-full bg-slate-100 text-slate-500';
+                }
+            }
+        }
+
+        function renderProxyChains() {
+            const list = document.getElementById('proxyChainsList');
+            if (!list) return;
+            const groupSet = new Set(getEffectiveAvailableGroupNames().map(normalizeUiGroupKey));
+
+            list.innerHTML = proxyChainsState.map(function(chain, cIdx) {
+                const hopsHtml = (chain.hops || []).map(function(hop, hIdx) {
+                    const role = hIdx === 0 ? '入口' : (hIdx === chain.hops.length - 1 ? '出口' : '中继 ' + hIdx);
+                    const trimmed = String(hop || '').trim();
+                    const isGroup = trimmed && groupSet.has(normalizeUiGroupKey(trimmed));
+                    const badgeHtml = trimmed
+                        ? '<span class="text-[9px] px-1.5 py-0.5 rounded ' + (isGroup ? 'bg-violet-100 text-violet-700' : 'bg-cyan-100 text-cyan-700') + '">' + (isGroup ? '分组' : '节点') + '</span>'
+                        : '';
+                    const arrow = hIdx < chain.hops.length - 1 ? '<span class="text-cyan-500 font-bold text-xs self-center">→</span>' : '';
+                    return '<div class="flex items-center gap-1 rounded-lg border ' + (chain.openHopIndex === hIdx ? 'border-cyan-400 bg-cyan-50/70' : 'border-slate-200 bg-slate-50/60') + ' px-2 py-1.5">' +
+                        '<div class="space-y-0.5">' +
+                            '<div class="flex items-center justify-between gap-1">' +
+                                '<span class="text-[10px] font-semibold text-slate-500">' + role + '</span>' +
+                                badgeHtml +
+                            '</div>' +
+                            '<div class="flex items-center gap-1">' +
+                                '<input class="form-input !py-1 !px-2 text-xs font-mono bg-white w-[140px]" value="' + escHtml(hop) + '" placeholder="节点或分组名" oninput="updateChainHopValue(' + cIdx + ',' + hIdx + ',this.value,false)">' +
+                                '<button type="button" onclick="toggleChainHopPicker(' + cIdx + ',' + hIdx + ')" class="text-[10px] px-1.5 py-1 rounded bg-white border border-slate-200 text-cyan-700 hover:bg-cyan-50" title="从列表选择节点或分组"><i class="fa-solid fa-caret-down"></i></button>' +
+                                (hIdx > 0 ? '<button type="button" onclick="moveHopInChain(' + cIdx + ',' + hIdx + ',-1)" class="text-[10px] text-slate-400 hover:text-slate-700" title="前移">‹</button>' : '') +
+                                (hIdx < chain.hops.length - 1 ? '<button type="button" onclick="moveHopInChain(' + cIdx + ',' + hIdx + ',1)" class="text-[10px] text-slate-400 hover:text-slate-700" title="后移">›</button>' : '') +
+                                (chain.hops.length > 2 ? '<button type="button" onclick="removeHopFromChain(' + cIdx + ',' + hIdx + ')" class="text-[10px] text-slate-400 hover:text-rose-600" title="删除此跳">×</button>' : '') +
+                            '</div>' +
+                        '</div>' +
+                    '</div>' + arrow;
+                }).join('');
+
+                const cleanHops = (chain.hops || []).map(function(h) { return String(h || '').trim(); }).filter(Boolean);
+                const previewText = cleanHops.length >= 2 ? cleanHops.join('  →  ') : '请填写至少 2 个跳点（入口 → 出口）';
+
+                return '<div class="rounded-xl border ' + (chain.enabled === false ? 'border-slate-200 bg-slate-50/70 opacity-70' : 'border-cyan-200 bg-white') + ' p-3 space-y-2.5 shadow-sm">' +
+                    '<div class="flex flex-wrap items-center justify-between gap-2">' +
+                        '<div class="flex items-center gap-2 flex-1 min-w-[160px]">' +
+                            '<input type="checkbox" class="accent-cyan-600" ' + (chain.enabled !== false ? 'checked' : '') + ' onchange="updateProxyChainMeta(' + cIdx + ',\\'enabled\\',this.checked)" title="启用/停用此链路">' +
+                            '<input class="form-input !py-1 !px-2 text-xs flex-1 max-w-[220px]" value="' + escHtml(chain.name || '') + '" placeholder="链路名称（可选，如 美区落地链）" oninput="updateProxyChainMeta(' + cIdx + ',\\'name\\',this.value)">' +
+                        '</div>' +
+                        '<div class="flex items-center gap-1.5">' +
+                            '<button type="button" onclick="addHopToChain(' + cIdx + ')" class="text-[11px] px-2 py-1 rounded-lg bg-cyan-50 border border-cyan-200 text-cyan-700 hover:bg-cyan-100 font-medium"><i class="fa-solid fa-plus mr-1"></i>添加一跳</button>' +
+                            '<button type="button" onclick="removeProxyChain(' + cIdx + ')" class="text-slate-400 hover:text-rose-600 p-1.5" title="删除链路"><i class="fa-solid fa-trash-can text-xs"></i></button>' +
+                        '</div>' +
+                    '</div>' +
+                    '<div class="flex flex-wrap items-stretch gap-1.5">' + hopsHtml + '</div>' +
+                    (chain.openHopIndex >= 0 ? (
+                        '<div class="rounded-lg border border-cyan-100 bg-cyan-50/40 p-2 space-y-1.5">' +
+                            '<div class="flex items-center justify-between gap-2">' +
+                                '<input type="text" class="form-input !py-1 !px-2 text-xs bg-white flex-1" value="' + escHtml(chain.hopQuery || '') + '" placeholder="搜索可选分组或节点..." oninput="updateChainHopQuery(' + cIdx + ',this.value)">' +
+                                '<button type="button" onclick="toggleChainHopPicker(' + cIdx + ',' + chain.openHopIndex + ')" class="text-[11px] text-slate-500 hover:text-slate-700">收起</button>' +
+                            '</div>' +
+                            '<div id="chain-hop-options-' + cIdx + '" class="flex flex-wrap gap-1.5 max-h-[140px] overflow-y-auto"></div>' +
+                        '</div>'
+                    ) : '') +
+                    '<p class="text-[11px] font-mono text-slate-500 truncate"><span class="text-cyan-700 font-sans font-semibold mr-1">流量方向:</span>' + escHtml(previewText) + '</p>' +
+                '</div>';
+            }).join('');
+
+            proxyChainsState.forEach(function(chain, cIdx) {
+                if (chain.openHopIndex >= 0) renderChainHopPickerBody(cIdx);
+            });
+            renderProxyChainsValidation();
         }
 
         function syncBaseCheckboxesFromOrder() {
@@ -3722,8 +4859,8 @@ async function renderUI(request, env, ctx) {
             const enableClashUi = enableClashUiInput.checked;
             const externalController = externalControllerInput.value.trim();
             const externalUi = externalUiInput.value.trim();
-            const proxyChain = getProxyChainNodes();
-            const proxyGroups = getProxyGroupsPayload();
+            const proxyChains = buildProxyChainsPayload();
+            const proxyGroups = buildProxyGroupsPayload();
 
             if (lang) params.append('lang', lang);
             if (ua) params.append('ua', ua);
@@ -3732,8 +4869,8 @@ async function renderUI(request, env, ctx) {
             if (enableClashUi) params.append('enable_clash_ui', 'true');
             if (externalController) params.append('external_controller', externalController);
             if (externalUi) params.append('external_ui_download_url', externalUi);
-            if (proxyChain.length >= 2 && target !== 'xray') params.append('proxy_chain', proxyChain.join(','));
-            if (proxyGroups.length > 0 && target !== 'xray') params.append('proxy_groups', JSON.stringify(proxyGroups));
+            if (proxyChains.length > 0 && target !== 'xray') params.append('proxy_chain', JSON.stringify(proxyChains));
+            if (proxyGroups && target !== 'xray') params.append('proxy_groups', JSON.stringify(proxyGroups));
 
             const finalUrl = baseUrl + '?' + params.toString();
             document.getElementById('finalLink').value = finalUrl;
@@ -3751,6 +4888,7 @@ async function renderUI(request, env, ctx) {
             if (isQRVisible) renderQRCode(finalUrl);
             updateImportButton(target, finalUrl);
             renderRoutingChain();
+            renderSystemGroupShortcuts();
         }
 
         function toggleQRCode() {
@@ -4007,9 +5145,10 @@ async function renderUI(request, env, ctx) {
             renderNodeSourceList();
         }
         loadCustomRulesFromStorage();
+        loadProxyRoutingFromStorage();
         setTarget('auto');
-        updateProxyChainPreview();
         renderProxyGroups();
+        renderProxyChains();
         toggleBaseRuleMode('preset');
     </script>
 </body>
