@@ -2606,10 +2606,11 @@ async function renderUI(request, env, ctx) {
                     headers: { 'Content-Type': 'application/json' },
                     body: JSON.stringify(payload)
                 });
-                if (!res.ok) {
-                    throw new Error(res.error || '同步节点列表失败');
+                const body = res && res.data ? res.data : {};
+                if (!res.ok || !body.ok) {
+                    throw new Error(body.error || '同步节点列表失败 (HTTP ' + res.httpStatus + ')');
                 }
-                syncedNodesState = Array.isArray(res.nodes) ? res.nodes : [];
+                syncedNodesState = Array.isArray(body.nodes) ? body.nodes : [];
                 if (banner) {
                     banner.innerText = '已同步 ' + syncedNodesState.length + ' 个有效节点（已应用当前清洗与重命名规则）';
                     banner.className = 'text-[11px] text-emerald-700 font-medium';
